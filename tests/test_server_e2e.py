@@ -671,6 +671,160 @@ class TestServerFullStackE2E(unittest.TestCase):
         self.assertEqual(code_chk, 200)
         self.assertEqual(chk_body["check"]["status"], "skipped")
 
+    def test_06_get_mcp_405_workspace_rules_switch_and_ignored_dirs(self) -> None:
+        """Verify GET /mcp 405, dynamic rules injection, per-session workspace switch, fallback profile, and ignored_dirs."""
+        import urllib.error
+
+        # 1. GET /mcp with Accept: text/event-stream must immediately return 405
+        req_get_mcp = urllib.request.Request(
+            f"{self.base_url}/mcp",
+            headers={
+                "Accept": "text/event-stream",
+                "Authorization": f"Bearer {self.token}",
+            },
+            method="GET",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as ctx_405:
+            opener.open(req_get_mcp, timeout=5.0)
+        self.assertEqual(ctx_405.exception.code, 405)
+
+        # 2. Workspace rules injection: AGENTS.md -> initial, no repeat, rules_changed, reset_session
+        agents_file = self.ws / "AGENTS.md"
+        agents_file.write_text("# Workspace Rules v1\nAlways verify carefully.\n", encoding="utf-8")
+
+        _, rpc1 = _http_json(
+            "POST",
+            f"{self.base_url}/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "harness_bootstrap", "arguments": {}}},
+        )
+        c1 = rpc1["result"]["content"]
+        self.assertGreaterEqual(len(c1), 2)
+        boot_json = json.loads(c1[0]["text"])
+        self.assertTrue(boot_json["ok"])
+        self.assertIn('<workspace_rules reason="initial"', c1[1]["text"])
+        self.assertIn("Always verify carefully.", c1[1]["text"])
+
+        # Second call without changes -> no duplicate injection
+        _, rpc2 = _http_json(
+            "POST",
+            f"{self.base_url}/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "list_dir", "arguments": {}}},
+        )
+        self.assertEqual(len(rpc2["result"]["content"]), 1)
+
+        # Modify AGENTS.md -> next call injects rules_changed
+        agents_file.write_text("# Workspace Rules v2\nStrict scope isolation.\n", encoding="utf-8")
+        _, rpc3 = _http_json(
+            "POST",
+            f"{self.base_url}/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": {"name": "list_dir", "arguments": {}}},
+        )
+        c3 = rpc3["result"]["content"]
+        self.assertEqual(len(c3), 2)
+        self.assertIn('reason="rules_changed"', c3[1]["text"])
+        self.assertIn("Strict scope isolation.", c3[1]["text"])
+
+        # Reset session via POST /bridge/rules -> next call re-injects
+        st_rst, rst_res = _http_json(
+            "POST",
+            f"{self.base_url}/bridge/rules",
+            token=self.token,
+            body={"action": "reset_session"},
+        )
+        self.assertEqual(st_rst, 200)
+        self.assertTrue(rst_res["ok"])
+        self.assertTrue(rst_res["reset"])
+
+        _, rpc4 = _http_json(
+            "POST",
+            f"{self.base_url}/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "list_dir", "arguments": {}}},
+        )
+        c4 = rpc4["result"]["content"]
+        self.assertEqual(len(c4), 2)
+        self.assertIn("<workspace_rules ", c4[1]["text"])
+
+        # 3. Switch workspace via POST /bridge/workspaces + fallback worker_profile inheritance
+        (self.ws / ".harness").mkdir(parents=True, exist_ok=True)
+        (self.ws / ".harness" / "worker_profile.json").write_text(
+            json.dumps({
+                "preferred_driver": "acp_stdio",
+                "drivers": {"acp_stdio": {"enabled": True, "argv": [sys.executable, "-c", "pass"]}},
+            }),
+            encoding="utf-8",
+        )
+        ws2 = Path(self.tmp.name) / "workspace_two"
+        ws2.mkdir(parents=True, exist_ok=True)
+        (ws2 / "ws2_only.py").write_text("WS2_TOKEN = 'ok_ws2'\n", encoding="utf-8")
+
+        st_ses, ses_res = _http_json(
+            "POST",
+            f"{self.base_url}/bridge/session",
+            token=self.token,
+            body={"tab_id": "tab_ws2", "conversation_id": "conv_ws2_01", "url": "https://gemini.google.com/app/conv_ws2_01"},
+        )
+        self.assertEqual(st_ses, 200)
+        self.assertIn("workspace", ses_res)
+        self.assertIn("rules_status", ses_res)
+
+        st_bind, bind_res = _http_json(
+            "POST",
+            f"{self.base_url}/bridge/workspaces",
+            token=self.token,
+            body={
+                "action": "bind",
+                "conversation_id": "conv_ws2_01",
+                "tab_id": "tab_ws2",
+                "workspace_dir": str(ws2),
+                "scope": "persistent",
+            },
+        )
+        self.assertEqual(st_bind, 200)
+        self.assertTrue(bind_res["ok"])
+
+        ro_list = _mcp_call(self.base_url, self.token, "list_dir", {})
+        self.assertIn("ws2_only.py", ro_list.get("_raw_text", ""))
+        ro_read = _mcp_call(self.base_url, self.token, "read_file", {"path": "ws2_only.py"})
+        self.assertIn("ok_ws2", ro_read.get("_raw_text", ""))
+
+        boot_ws2 = _mcp_call(self.base_url, self.token, "harness_bootstrap", {"force_refresh": True})
+        self.assertEqual(Path(boot_ws2["workspace"]).resolve(), ws2.resolve())
+        self.assertTrue(boot_ws2["driver_probe"]["tracks"]["acp_stdio"]["ready"])
+
+        # 4. POST /bridge/ignored_dirs skips directory in list_dir / find_files / grep_search & persists config.json
+        noisy_dir = ws2 / "noisy_cache"
+        noisy_dir.mkdir(parents=True, exist_ok=True)
+        (noisy_dir / "noise_hit.py").write_text("NEEDLE_IN_NOISE = 123\n", encoding="utf-8")
+
+        st_ign, ign_res = _http_json(
+            "POST",
+            f"{self.base_url}/bridge/ignored_dirs",
+            token=self.token,
+            body={"action": "add", "dirs": ["noisy_cache"]},
+        )
+        self.assertEqual(st_ign, 200)
+        self.assertIn("noisy_cache", ign_res["ignored_dirs"])
+
+        ld_after = _mcp_call(self.base_url, self.token, "list_dir", {})
+        ff_after = _mcp_call(self.base_url, self.token, "find_files", {"pattern": "*.py"})
+        gs_after = _mcp_call(self.base_url, self.token, "grep_search", {"query": "NEEDLE_IN_NOISE"})
+        self.assertNotIn("noisy_cache", ld_after.get("_raw_text", ""))
+        self.assertNotIn("noise_hit.py", ff_after.get("_raw_text", ""))
+        self.assertNotIn("noise_hit.py", gs_after.get("_raw_text", ""))
+
+        persisted_cfg = json.loads((self.state_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertIn("noisy_cache", persisted_cfg["workspace"]["ignored_dirs"])
+
+        # Bridge GET endpoints sanity check
+        for ep in ("/bridge/workspaces", "/bridge/rules", "/bridge/ignored_dirs", "/bridge/public_url"):
+            st_ep, _ = _http_json("GET", f"{self.base_url}{ep}", token=self.token)
+            self.assertEqual(st_ep, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

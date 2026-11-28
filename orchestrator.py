@@ -172,6 +172,7 @@ except ImportError:
         max_lines_per_file: int = 120,
         *,
         sibling_scopes: list[str] | None = None,
+        extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         ws = Path(workspace).resolve()
         snap_dir = ws / ".harness" / "snapshots" / f"{tag}_r{round_num}"
@@ -193,7 +194,7 @@ except ImportError:
             }
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         base_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
-        ignores = set(_FALLBACK_IGNORE_DIRS) | set(manifest.get("extra_ignore_dirs") or ())
+        ignores = set(_FALLBACK_IGNORE_DIRS) | set(manifest.get("extra_ignore_dirs") or ()) | set(extra_ignore_dirs or ())
         cur_files: dict[str, bytes] = {}
         for root, dirnames, filenames in os.walk(ws):
             dirnames[:] = sorted(d for d in dirnames if d not in ignores)
@@ -289,6 +290,7 @@ except ImportError:
         round_num: int = 1,
         *,
         exclude_scopes: list[str] | None = None,
+        extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         ws = Path(workspace).resolve()
         snap_dir = ws / ".harness" / "snapshots" / f"{tag}_r{round_num}"
@@ -301,7 +303,7 @@ except ImportError:
                 "skipped_unbacked_files": [],
                 "skipped_sibling_files": [],
             }
-        diff = compute_audit_diff(ws, tag, round_num)
+        diff = compute_audit_diff(ws, tag, round_num, extra_ignore_dirs=extra_ignore_dirs)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         base_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
         norm_excl = [s.replace("\\", "/").strip("/") for s in (exclude_scopes or ()) if str(s).strip()]
@@ -429,17 +431,33 @@ except ImportError:
                 },
             ]
 
-        def _confine(self, raw_path: str | None) -> Path:
+        def _confine(self, raw_path: str | None, ws_root: Path | None = None) -> Path:
+            base = ws_root or self.workspace
             rel = str(raw_path or ".").strip() or "."
-            cand = (self.workspace / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
-            ws_norm = os.path.normcase(str(self.workspace))
+            cand = (base / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+            ws_norm = os.path.normcase(str(base))
             cand_norm = os.path.normcase(str(cand))
             if cand_norm != ws_norm and not cand_norm.startswith(ws_norm + os.sep):
                 raise ValueError(f"path escapes workspace boundary: {raw_path}")
             return cand
 
-        def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            *,
+            workspace_override: Path | None = None,
+        ) -> dict[str, Any]:
             args = arguments or {}
+            old_ws = self.workspace
+            if workspace_override is not None:
+                self.workspace = Path(workspace_override).resolve()
+            try:
+                return self._call_tool_inner(name, args)
+            finally:
+                self.workspace = old_ws
+
+        def _call_tool_inner(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
             if name == "list_dir":
                 target = self._confine(args.get("path", "."))
                 if not target.is_dir():
@@ -1473,15 +1491,18 @@ class HarnessOrchestrator:
             "max_inline_chars": max_inline_chars,
             "max_lines_per_file": max_lines_per_file,
         }
-        if sibling_scopes:
-            try:
-                sig = inspect.signature(self._compute_audit_diff)
-                if "sibling_scopes" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    kwargs["sibling_scopes"] = sibling_scopes
-            except (TypeError, ValueError):
-                pass
+        params: dict[str, inspect.Parameter] = {}
+        has_varkw = False
+        try:
+            sig = inspect.signature(self._compute_audit_diff)
+            params = dict(sig.parameters)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            pass
+        if sibling_scopes and (has_varkw or "sibling_scopes" in params):
+            kwargs["sibling_scopes"] = sibling_scopes
+        if self.extra_ignore_dirs and (has_varkw or "extra_ignore_dirs" in params):
+            kwargs["extra_ignore_dirs"] = self.extra_ignore_dirs
         res = self._compute_audit_diff(self.workspace, tag, round_num, **kwargs)
         if isinstance(res, dict) and "sibling_scoped_files" not in res:
             res = dict(res)
@@ -1496,15 +1517,18 @@ class HarnessOrchestrator:
         exclude_scopes: list[str] | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
-        if exclude_scopes:
-            try:
-                sig = inspect.signature(self._rollback_to_baseline)
-                if "exclude_scopes" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    kwargs["exclude_scopes"] = exclude_scopes
-            except (TypeError, ValueError):
-                pass
+        params: dict[str, inspect.Parameter] = {}
+        has_varkw = False
+        try:
+            sig = inspect.signature(self._rollback_to_baseline)
+            params = dict(sig.parameters)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            pass
+        if exclude_scopes and (has_varkw or "exclude_scopes" in params):
+            kwargs["exclude_scopes"] = exclude_scopes
+        if self.extra_ignore_dirs and (has_varkw or "extra_ignore_dirs" in params):
+            kwargs["extra_ignore_dirs"] = self.extra_ignore_dirs
         return self._rollback_to_baseline(self.workspace, tag, round_num, **kwargs)
 
     # ------------------------------------------------------------------
@@ -1606,7 +1630,13 @@ class HarnessOrchestrator:
         ro_defs = list(self.readonly.tool_definitions())
         return list(ORCHESTRATION_TOOL_DEFS) + ro_defs
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        workspace_override: Path | None = None,
+    ) -> dict[str, Any]:
         """Execute one of the 9 exposed MCP tools and return standard MCP content result."""
         args = dict(arguments or {})
         try:
@@ -1636,7 +1666,13 @@ class HarnessOrchestrator:
                 return self._mcp_json_result(res, is_error=not res.get("ok", True))
 
             if self.readonly.has_tool(name):
-                ro_res = self.readonly.call_tool(name, args)
+                if workspace_override is not None:
+                    try:
+                        ro_res = self.readonly.call_tool(name, args, workspace_override=workspace_override)
+                    except TypeError:
+                        ro_res = self.readonly.call_tool(name, args)
+                else:
+                    ro_res = self.readonly.call_tool(name, args)
                 if isinstance(ro_res, dict) and isinstance(ro_res.get("content"), list):
                     return self._sanitize({
                         "content": ro_res["content"],
@@ -1765,14 +1801,28 @@ class HarnessOrchestrator:
         constraints = spec.get("constraints") or []
         verify_cmd = str(spec.get("verify_cmd") or "").strip()
 
+        rule_files: list[str] = []
+        try:
+            from workspace_rules import discover_rule_file_relpaths
+            rule_files = discover_rule_file_relpaths(self.workspace)
+        except Exception:  # noqa: BLE001
+            for pat in ("AGENTS.md", "GEMINI.md", "CLAUDE.md", ".gemini/AGENTS.md", ".gemini/GEMINI.md"):
+                if (self.workspace / pat).is_file():
+                    rule_files.append(pat)
+
         lines = [
             f"# Harness Work Order: `{tag}` (Round {round_num})",
             "",
+        ]
+        if rule_files:
+            lines.append(f"> 工作区权威规则文件：{', '.join(rule_files)}（动手前请优先遵守）")
+            lines.append("")
+        lines.extend([
             f"- **Workspace**: `{self.workspace}`",
             f"- **Title**: {spec.get('title', '')}",
             f"- **Risk Level**: `{spec.get('risk_level', 'medium')}`",
             f"- **Max Rework Rounds**: `{task.get('max_rework_rounds', self.max_rework_rounds)}`",
-        ]
+        ])
         if task.get("batch_id"):
             lines.append(f"- **Batch ID**: `{task['batch_id']}`")
         if task.get("depends_on"):

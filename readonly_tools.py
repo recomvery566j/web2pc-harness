@@ -10,12 +10,16 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .snapshot_diff import DEFAULT_IGNORE_DIRS
+    from .snapshot_diff import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_REL_DIRS
 except ImportError:
     _HERE = Path(__file__).resolve().parent
     if str(_HERE) not in sys.path:
         sys.path.insert(0, str(_HERE))
-    from snapshot_diff import DEFAULT_IGNORE_DIRS
+    try:
+        from snapshot_diff import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_REL_DIRS
+    except ImportError:
+        from snapshot_diff import DEFAULT_IGNORE_DIRS
+        DEFAULT_IGNORE_REL_DIRS = ("runtime/cache", "Web2Pc-harness/logs", "Gemini-Windows-Mcp/logs")
 
 _MSYS_PATH_RE = re.compile(r"^/([a-zA-Z])(?:/(.*))?$")
 _MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
@@ -206,17 +210,31 @@ class ReadonlyToolset:
             },
         ]
 
-    def _is_ignored_dir_name(self, dirname: str) -> bool:
+    def _is_ignored_dir_name(self, dirname: str, rel_dir_posix: str = ".") -> bool:
         d_low = dirname.lower()
+        cand_rel = dirname if rel_dir_posix == "." else f"{rel_dir_posix}/{dirname}"
+        cand_rel_low = cand_rel.lower()
+        for rel_pat in DEFAULT_IGNORE_REL_DIRS:
+            rp_low = rel_pat.strip().replace("\\", "/").strip("/").lower()
+            if rp_low and (cand_rel_low == rp_low or cand_rel_low.endswith("/" + rp_low)):
+                return True
         for pat in self.ignore_dirs:
-            p = pat.strip()
+            p = pat.strip().replace("\\", "/").strip("/")
             if not p:
                 continue
-            if any(ch in p for ch in "*?["):
-                if fnmatch.fnmatchcase(d_low, p.lower()):
+            p_low = p.lower()
+            if "/" in p_low:
+                if any(ch in p_low for ch in "*?["):
+                    if fnmatch.fnmatchcase(cand_rel_low, p_low):
+                        return True
+                elif cand_rel_low == p_low or cand_rel_low.startswith(p_low + "/"):
                     return True
-            elif d_low == p.lower():
-                return True
+            else:
+                if any(ch in p_low for ch in "*?["):
+                    if fnmatch.fnmatchcase(d_low, p_low):
+                        return True
+                elif d_low == p_low:
+                    return True
         return False
 
     def _is_protected_path(self, resolved_target: Path, ws_root: Path) -> str | None:
@@ -274,6 +292,7 @@ class ReadonlyToolset:
         snapshots_root = (ws_root / ".harness" / "snapshots").resolve(strict=False)
         for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
             cur_dir = Path(dirpath)
+            rel_dir_posix = "." if cur_dir == ws_root else cur_dir.relative_to(ws_root).as_posix()
             kept_dirs: list[str] = []
             for d in sorted(dirnames):
                 full_d = cur_dir / d
@@ -282,7 +301,7 @@ class ReadonlyToolset:
                 res_d = full_d.resolve(strict=False)
                 if not _is_within(res_d, ws_root) or _is_within(res_d, snapshots_root):
                     continue
-                if not include_ignored and self._is_ignored_dir_name(d):
+                if not include_ignored and self._is_ignored_dir_name(d, rel_dir_posix):
                     continue
                 kept_dirs.append(d)
             dirnames[:] = kept_dirs
@@ -315,6 +334,7 @@ class ReadonlyToolset:
         rows: list[str] = []
         count = 0
         if not recursive:
+            rel_target_posix = "." if target == ws_root else target.relative_to(ws_root).as_posix()
             with os.scandir(target) as it:
                 entries = sorted(it, key=lambda e: e.name.lower())
             for entry in entries:
@@ -324,7 +344,7 @@ class ReadonlyToolset:
                 if not _is_within(res_e, ws_root) or _is_within(res_e, snapshots_root):
                     continue
                 is_dir = entry.is_dir(follow_symlinks=False)
-                if is_dir and not include_ignored and self._is_ignored_dir_name(entry.name):
+                if is_dir and not include_ignored and self._is_ignored_dir_name(entry.name, rel_target_posix):
                     continue
                 if not is_dir and entry.name.lower() in _PROTECTED_FILE_NAMES_LOWER:
                     continue
@@ -340,6 +360,7 @@ class ReadonlyToolset:
         else:
             for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
                 cur_dir = Path(dirpath)
+                rel_ws_posix = "." if cur_dir == ws_root else cur_dir.relative_to(ws_root).as_posix()
                 kept_dirs: list[str] = []
                 for d in sorted(dirnames):
                     full_d = cur_dir / d
@@ -348,7 +369,7 @@ class ReadonlyToolset:
                     res_d = full_d.resolve(strict=False)
                     if not _is_within(res_d, ws_root) or _is_within(res_d, snapshots_root):
                         continue
-                    if not include_ignored and self._is_ignored_dir_name(d):
+                    if not include_ignored and self._is_ignored_dir_name(d, rel_ws_posix):
                         continue
                     kept_dirs.append(d)
                 dirnames[:] = kept_dirs
@@ -601,12 +622,18 @@ class ReadonlyToolset:
             combined = header + head_part + guide + tail_part
         return _text_result(combined[:cap])
 
-    def call_tool(self, name: str, arguments: dict) -> dict:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        workspace_override: Path | None = None,
+    ) -> dict:
         """Executes list_dir | find_files | grep_search | read_file safely confined within workspace."""
         if not self.has_tool(name):
             return _text_result(f"Error: unsupported readonly tool '{name}'", is_error=True)
         args = arguments if isinstance(arguments, dict) else {}
-        ws_root = self._workspace.resolve()
+        ws_root = Path(workspace_override).resolve() if workspace_override is not None else self._workspace.resolve()
         if not ws_root.is_dir():
             return _text_result(f"Error: workspace directory does not exist: {ws_root}", is_error=True)
 

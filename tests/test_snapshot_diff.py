@@ -61,6 +61,7 @@ class TestSnapshotDiffAndRollback(unittest.TestCase):
                 "max_inline_chars",
                 "max_lines_per_file",
                 "sibling_scopes",
+                "extra_ignore_dirs",
             ],
         )
         self.assertEqual(sig_diff.parameters["round_num"].default, 1)
@@ -70,17 +71,21 @@ class TestSnapshotDiffAndRollback(unittest.TestCase):
         self.assertEqual(sig_diff.parameters["max_lines_per_file"].default, 120)
         self.assertEqual(sig_diff.parameters["sibling_scopes"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertIsNone(sig_diff.parameters["sibling_scopes"].default)
+        self.assertEqual(sig_diff.parameters["extra_ignore_dirs"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(sig_diff.parameters["extra_ignore_dirs"].default)
 
         sig_rb = inspect.signature(rollback_to_baseline)
         self.assertEqual(
             list(sig_rb.parameters.keys()),
-            ["workspace", "tag", "round_num", "only_files", "exclude_scopes"],
+            ["workspace", "tag", "round_num", "only_files", "exclude_scopes", "extra_ignore_dirs"],
         )
         self.assertEqual(sig_rb.parameters["round_num"].default, 1)
         self.assertEqual(sig_rb.parameters["only_files"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertIsNone(sig_rb.parameters["only_files"].default)
         self.assertEqual(sig_rb.parameters["exclude_scopes"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertIsNone(sig_rb.parameters["exclude_scopes"].default)
+        self.assertEqual(sig_rb.parameters["extra_ignore_dirs"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(sig_rb.parameters["extra_ignore_dirs"].default)
 
         sig_sc = inspect.signature(check_scope_conflicts)
         self.assertEqual(list(sig_sc.parameters.keys()), ["scope_a", "scope_b"])
@@ -616,6 +621,53 @@ class TestConcurrentScopeIsolation(unittest.TestCase):
             self.assertEqual((ws / "mod_a.py").read_text(encoding="utf-8"), "A = 1\n")
             self.assertTrue((ws / "rogue2.txt").exists())
             self.assertEqual((ws / "mod_b.py").read_text(encoding="utf-8"), "B = 2\n")
+
+    def test_runtime_cache_default_ignored_and_audit_extra_ignore_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "src").mkdir()
+            (ws / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+            cache_dir = ws / "agy-billion-context" / "runtime" / "cache" / "billion-context"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / ".advisory-check").write_text("t0\n", encoding="utf-8")
+            (ws / "custom_cache").mkdir()
+            (ws / "custom_cache" / "old.dat").write_text("v1\n", encoding="utf-8")
+
+            capture_baseline(ws, "T-IGN", round_num=1)
+
+            # Mutate runtime/cache, add post-snapshot custom_cache noise, and edit in-scope file
+            (cache_dir / ".advisory-check").write_text("t1\n", encoding="utf-8")
+            (cache_dir / ".release-notes-check").write_text("r1\n", encoding="utf-8")
+            (ws / "custom_cache" / "old.dat").write_text("v2\n", encoding="utf-8")
+            (ws / "custom_cache" / "new.dat").write_text("v3\n", encoding="utf-8")
+            (ws / "src" / "app.py").write_text("X = 2\n", encoding="utf-8")
+
+            # Without extra_ignore_dirs: runtime/cache is already ignored by default, custom_cache is reported
+            audit_default = compute_audit_diff(ws, "T-IGN", round_num=1, scope_files=["src/app.py"])
+            self.assertTrue(audit_default["ok"])
+            self.assertEqual(audit_default["changed_files"], ["custom_cache/new.dat", "custom_cache/old.dat", "src/app.py"])
+            self.assertEqual(audit_default["out_of_scope_files"], ["custom_cache/new.dat", "custom_cache/old.dat"])
+
+            # With extra_ignore_dirs=["custom_cache"]: post-snapshot custom_cache noise is filtered out cleanly
+            audit_filtered = compute_audit_diff(
+                ws,
+                "T-IGN",
+                round_num=1,
+                scope_files=["src/app.py"],
+                extra_ignore_dirs=["custom_cache"],
+            )
+            self.assertTrue(audit_filtered["ok"])
+            self.assertEqual(audit_filtered["changed_files"], ["src/app.py"])
+            self.assertEqual(audit_filtered["deleted_files"], [])
+            self.assertEqual(audit_filtered["out_of_scope_files"], [])
+
+            # Rollback with extra_ignore_dirs also preserves ignored directories
+            rb = rollback_to_baseline(ws, "T-IGN", round_num=1, extra_ignore_dirs=["custom_cache"])
+            self.assertTrue(rb["ok"])
+            self.assertEqual(rb["restored_files"], ["src/app.py"])
+            self.assertEqual(rb["removed_added_files"], [])
+            self.assertEqual((ws / "custom_cache" / "new.dat").read_text(encoding="utf-8"), "v3\n")
+            self.assertEqual((cache_dir / ".release-notes-check").read_text(encoding="utf-8"), "r1\n")
 
 
 if __name__ == "__main__":

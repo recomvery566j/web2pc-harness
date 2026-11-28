@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Local MCP Bridge
 // @namespace    https://github.com/recomvery566j/
-// @version      2.1.0
+// @version      2.2.0
 // @description  Gemini 网页端统一本地桥接脚本 —— 按槽位独立对接两个职责不同、物理分立的开源后端（不做后端融合）：🛠 单兵工作台底座 Gemini-Windows-Mcp (:15672) 与 🎯 主从编排调度台 Web2Pc-Harness (:15673)。支持双槽位一键秒切与按会话记忆、草稿避让锁、跨设备会话自动同步与多派发合批唤醒。
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
@@ -1873,13 +1873,13 @@
   function resetSlotRuntimeState() {
     bridgeConnected = false;
     lastErrorMsg = '';
+    currentRulesStatus = null;
+    currentWorkspace = null;
     if (activeSlot !== 'harness') {
       activeHarness = null;
     }
     if (activeSlot !== 'solo') {
       currentPolicy = null;
-      currentRulesStatus = null;
-      currentWorkspace = null;
       currentTaskPlan = null;
       activeApprovals = [];
       activeIgnoreSuggestions = [];
@@ -1973,6 +1973,14 @@
 
   function handleBridgeMeta(resp) {
     if (!resp || typeof resp !== 'object') return;
+    if (Object.prototype.hasOwnProperty.call(resp, 'rules_status')) {
+      currentRulesStatus = resp.rules_status || null;
+    }
+    if (Object.prototype.hasOwnProperty.call(resp, 'workspace_binding')) {
+      currentWorkspace = resp.workspace_binding || null;
+    } else if (Object.prototype.hasOwnProperty.call(resp, 'workspace')) {
+      currentWorkspace = resp.workspace || null;
+    }
     if (activeSlot === 'harness') {
       if (Object.prototype.hasOwnProperty.call(resp, 'active_harness')) {
         activeHarness = resp.active_harness || null;
@@ -1985,12 +1993,6 @@
 
     if (Object.prototype.hasOwnProperty.call(resp, 'effective_policy')) {
       currentPolicy = resp.effective_policy || null;
-    }
-    if (Object.prototype.hasOwnProperty.call(resp, 'rules_status')) {
-      currentRulesStatus = resp.rules_status || null;
-    }
-    if (Object.prototype.hasOwnProperty.call(resp, 'workspace_binding')) {
-      currentWorkspace = resp.workspace_binding || null;
     }
     if (Object.prototype.hasOwnProperty.call(resp, 'task_plan')) {
       currentTaskPlan = resp.task_plan || null;
@@ -2341,7 +2343,12 @@
         labelEl.textContent = harnessBadge;
       } else {
         dotEl.style.background = '#10b981';
-        labelEl.textContent = cid ? `● ${cid.slice(0, 8)} · 待命` : '● 首轮待ID';
+        const baseText = cid ? `● ${cid.slice(0, 8)} · 待命` : '● 首轮待ID';
+        const wsLabel =
+          currentWorkspace && currentWorkspace.is_custom && currentWorkspace.label
+            ? String(currentWorkspace.label).slice(0, 12)
+            : '';
+        labelEl.textContent = wsLabel ? `${baseText} · 📁${wsLabel}` : baseText;
       }
       return;
     }
@@ -2910,7 +2917,7 @@
 
     const cid = getConversationId();
     const h3 = document.createElement('h3');
-    h3.textContent = 'Gemini Local MCP Bridge v2.1 · 双独立后端桥接控制台';
+    h3.textContent = 'Gemini Local MCP Bridge v2.2 · 双独立后端桥接控制台';
     Object.assign(h3.style, { margin: '0 0 6px 0', fontSize: '16px' });
 
     const info = document.createElement('div');
@@ -3201,7 +3208,7 @@
     const soloOnlyWrap = document.createElement('div');
     const soloCollapsedHint = document.createElement('div');
     soloCollapsedHint.textContent =
-      'ℹ️ 当前处于「🎯 主从台 (:15673)」模式：Web 主控仅使用只读探针与主从编排工具，本地写文件与命令执行由独立 Worker 承担。若需调整单兵工作区目录、白名单或本地桥权限，点击上方「🛠 单兵台 (:15672)」即可秒切展开。';
+      'ℹ️ 当前处于「🎯 主从台 (:15673)」模式：上方的工作区切换、规则注入、忽略目录与公网入口自检对当前主从槽位直接生效；仅「全局白名单目录」与「单兵本地桥读写/执行权限档位」属于「🛠 单兵台 (:15672)」专属，切回单兵槽位时自动展开。';
     Object.assign(soloCollapsedHint.style, {
       background: '#111214',
       border: '1px solid #27272a',
@@ -3354,7 +3361,7 @@
     });
     const wsCurrentMsg = document.createElement('div');
     wsCurrentMsg.textContent = '正在读取工作区配置...';
-    Object.assign(wsCurrentMsg.style, { color: '#a1a1aa', lineHeight: '1.5', wordBreak: 'break-all', flex: '1' });
+    Object.assign(wsCurrentMsg.style, { color: '#a1a1aa', lineHeight: '1.5', wordBreak: 'break-all', whiteSpace: 'pre-line', flex: '1' });
 
     const btnResetDefaultWs = document.createElement('button');
     btnResetDefaultWs.type = 'button';
@@ -3399,13 +3406,31 @@
     });
 
     const wsBtnRow = document.createElement('div');
-    Object.assign(wsBtnRow.style, { display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' });
+    Object.assign(wsBtnRow.style, { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '8px' });
     const btnPickFolder = mkSmallBtn('📂 本机选文件夹并绑定', '#059669');
     const btnAddSavedWs = mkSmallBtn('仅保存目录', '#27272a', '1px solid #52525b', '#e4e4e7');
     const btnBindWs = mkSmallBtn('保存并绑定当前会话', '#2563eb');
+    const wsPersistLbl = document.createElement('label');
+    Object.assign(wsPersistLbl.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '5px',
+      fontSize: '11.5px',
+      color: '#d4d4d8',
+      cursor: 'pointer',
+      marginLeft: 'auto',
+    });
+    const chkWsPersist = document.createElement('input');
+    chkWsPersist.type = 'checkbox';
+    chkWsPersist.checked = !(currentWorkspace && currentWorkspace.is_custom && currentWorkspace.scope === 'session');
+    const wsPersistTxt = document.createElement('span');
+    wsPersistTxt.textContent = '永久记住本会话工作区绑定';
+    wsPersistLbl.appendChild(chkWsPersist);
+    wsPersistLbl.appendChild(wsPersistTxt);
     wsBtnRow.appendChild(btnPickFolder);
     wsBtnRow.appendChild(btnBindWs);
     wsBtnRow.appendChild(btnAddSavedWs);
+    wsBtnRow.appendChild(wsPersistLbl);
 
     const rulesDivider = document.createElement('div');
     Object.assign(rulesDivider.style, {
@@ -3692,18 +3717,20 @@
     pubBox.appendChild(pubBtnRow);
     pubBox.appendChild(pubStatusMsg);
 
-    soloOnlyWrap.appendChild(makeSectionTitle('当前窗口工作区目录（独立切换与规则同步）'));
-    soloOnlyWrap.appendChild(wsBox);
+    const commonSectionsWrap = document.createElement('div');
+    commonSectionsWrap.appendChild(makeSectionTitle('当前窗口工作区目录（独立切换与规则同步）'));
+    commonSectionsWrap.appendChild(wsBox);
+    commonSectionsWrap.appendChild(makeSectionTitle('忽略检索目录（list_dir / find_files / grep_search 自动跳过）'));
+    commonSectionsWrap.appendChild(ignBox);
+    commonSectionsWrap.appendChild(makeSectionTitle('公网入口连通性自检（配置 Google MCP 前必测）'));
+    commonSectionsWrap.appendChild(pubBox);
+
     soloOnlyWrap.appendChild(makeSectionTitle('全局白名单目录（跨所有非禁止会话免授权自由读写）'));
     soloOnlyWrap.appendChild(wlBox);
-    soloOnlyWrap.appendChild(makeSectionTitle('忽略检索目录（list_dir / find_files / grep_search 自动跳过）'));
-    soloOnlyWrap.appendChild(ignBox);
     soloOnlyWrap.appendChild(makeSectionTitle('当前窗口权限档位（基于本会话链接）'));
     soloOnlyWrap.appendChild(permBox);
     soloOnlyWrap.appendChild(makeSectionTitle('已授权的会话链接清单'));
     soloOnlyWrap.appendChild(savedListEl);
-    soloOnlyWrap.appendChild(makeSectionTitle('公网入口连通性自检（配置 Google MCP 前必测）'));
-    soloOnlyWrap.appendChild(pubBox);
 
     function renderPublicCheckResult(resp) {
       if (!resp || !resp.check) return;
@@ -3744,7 +3771,7 @@
       pubStatusMsg.textContent = '正在调用外部双栈 TCP 探针检测（约 2~6 秒）...';
       pubStatusMsg.style.color = '#93c5fd';
       try {
-        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/check_public_url', {
+        const res = await mcpJsonForSlot(activeSlot, 'POST', '/bridge/check_public_url', {
           public_base_url: inpPubUrl.value.trim(),
           save: Boolean(saveFirst),
         });
@@ -3891,12 +3918,12 @@
           btnUse.style.fontSize = '11px';
           btnUse.addEventListener('click', async () => {
             try {
-              await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+              await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
                 action: 'bind',
                 conversation_id: getConversationId(),
                 tab_id: TAB_ID,
                 workspace_dir: item.path,
-                scope: chkPersist.checked ? 'persistent' : 'session',
+                scope: chkWsPersist.checked ? 'persistent' : 'session',
                 url: location.href,
                 title: document.title,
                 save_to_list: false,
@@ -3915,7 +3942,7 @@
         btnRem.style.padding = '3px 8px';
         btnRem.style.fontSize = '11px';
         btnRem.addEventListener('click', async () => {
-          await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+          await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
             action: 'remove_saved',
             workspace_dir: item.path,
           });
@@ -4087,7 +4114,7 @@
         btnRem.style.fontSize = '11px';
         btnRem.addEventListener('click', async () => {
           try {
-            const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', {
+            const res = await mcpJsonForSlot(activeSlot, 'POST', '/bridge/ignored_dirs', {
               action: 'remove',
               dir: dirName,
             });
@@ -4106,10 +4133,36 @@
 
     async function refreshPermissionsPanel() {
       if (activeSlot !== 'solo') {
-        const snap = getSlotToken('harness')
-          ? await mcpJsonForSlot('harness', 'GET', '/bridge/status').catch(() => null)
-          : null;
+        if (!getSlotToken('harness')) {
+          renderHarnessStatusCard(null);
+          wsCurrentMsg.textContent = '请先在下方填写 🎯 主从台 (:15673) 的本地 Token 后保存测试。';
+          wsCurrentMsg.style.color = '#fca5a5';
+          rulesInfoMsg.textContent = '连接本地桥后可自动探测当前工作区的规则文件。';
+          rulesInfoMsg.style.color = '#71717a';
+          return;
+        }
+        const [snap, wsSnap, rulesSnap, ignSnap, pubResp] = await Promise.all([
+          mcpJsonForSlot('harness', 'GET', '/bridge/status').catch(() => null),
+          mcpJsonForSlot('harness', 'GET', '/bridge/workspaces').catch(() => null),
+          mcpJsonForSlot('harness', 'GET', '/bridge/rules').catch(() => null),
+          mcpJsonForSlot('harness', 'GET', '/bridge/ignored_dirs').catch(() => null),
+          mcpJsonForSlot('harness', 'GET', '/bridge/public_url').catch(() => null),
+        ]);
         renderHarnessStatusCard(snap);
+        if (pubResp && typeof pubResp.public_base_url === 'string') {
+          inpPubUrl.value = pubResp.public_base_url;
+        }
+        if (wsSnap) {
+          renderWorkspacePanel(wsSnap);
+        }
+        if (ignSnap) {
+          renderIgnoredDirsPanel(ignSnap);
+        }
+        if (rulesSnap && rulesSnap.tab_rules && rulesSnap.tab_rules[TAB_ID]) {
+          renderRulesInfo(rulesSnap.tab_rules[TAB_ID]);
+        } else if (currentRulesStatus) {
+          renderRulesInfo(currentRulesStatus);
+        }
         return;
       }
       if (!getSlotToken('solo')) {
@@ -4130,7 +4183,7 @@
           }).catch(() => null),
           mcpJsonForSlot('solo', 'GET', '/bridge/public_url').catch(() => null),
         ]);
-        if (pubResp && typeof pubResp.public_base_url === 'string' && !inpPubUrl.value.trim()) {
+        if (pubResp && typeof pubResp.public_base_url === 'string') {
           inpPubUrl.value = pubResp.public_base_url;
         }
         if (planResp) {
@@ -4346,6 +4399,7 @@
       btnTabHarness.style.color = isHarness ? '#ffffff' : '#a1a1aa';
 
       harnessSectionWrap.style.display = isHarness ? 'block' : 'none';
+      planDivider.style.display = isHarness ? 'none' : 'flex';
       soloOnlyWrap.style.display = isHarness ? 'none' : 'block';
       soloCollapsedHint.style.display = isHarness ? 'block' : 'none';
     };
@@ -4353,6 +4407,9 @@
     btnTabSolo.addEventListener('click', async () => {
       setSlotConfig('solo', fSoloUrl.inp.value, fSoloTok.inp.value);
       setSlotConfig('harness', fHarnessUrl.inp.value, fHarnessTok.inp.value);
+      inpPubUrl.value = '';
+      pubStatusMsg.textContent = '等待测试（未填写公网域名时仅本机/油猴可用，不影响本地服务启动）。';
+      pubStatusMsg.style.color = '#a1a1aa';
       await switchSlot('solo', { manual: true });
       refreshModalSlotUI();
       await refreshPermissionsPanel();
@@ -4361,6 +4418,9 @@
     btnTabHarness.addEventListener('click', async () => {
       setSlotConfig('solo', fSoloUrl.inp.value, fSoloTok.inp.value);
       setSlotConfig('harness', fHarnessUrl.inp.value, fHarnessTok.inp.value);
+      inpPubUrl.value = '';
+      pubStatusMsg.textContent = '等待测试（未填写公网域名时仅本机/油猴可用，不影响本地服务启动）。';
+      pubStatusMsg.style.color = '#a1a1aa';
       await switchSlot('harness', { manual: true });
       refreshModalSlotUI();
       await refreshPermissionsPanel();
@@ -4413,12 +4473,12 @@
       btnPickFolder.disabled = true;
       btnPickFolder.textContent = '请在系统弹窗选择文件夹...';
       try {
-        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+        const res = await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
           action: 'pick_folder',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
           bind: true,
-          scope: chkPersist.checked ? 'persistent' : 'session',
+          scope: chkWsPersist.checked ? 'persistent' : 'session',
           url: location.href,
           title: document.title,
           initial_dir: (currentWorkspace && currentWorkspace.workspace_dir) || '',
@@ -4440,7 +4500,7 @@
       try {
         const dir = inpWsDir.value.trim();
         if (!dir) throw new Error('请输入要保存的文件夹路径');
-        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+        await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
           action: 'add_saved',
           workspace_dir: dir,
         });
@@ -4456,12 +4516,12 @@
       try {
         const dir = inpWsDir.value.trim();
         if (!dir) throw new Error('请输入要绑定到当前会话的文件夹路径');
-        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+        await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
           action: 'bind',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
           workspace_dir: dir,
-          scope: chkPersist.checked ? 'persistent' : 'session',
+          scope: chkWsPersist.checked ? 'persistent' : 'session',
           url: location.href,
           title: document.title,
           save_to_list: true,
@@ -4477,7 +4537,7 @@
 
     btnResetDefaultWs.addEventListener('click', async () => {
       try {
-        await mcpJsonForSlot('solo', 'POST', '/bridge/workspaces', {
+        await mcpJsonForSlot(activeSlot, 'POST', '/bridge/workspaces', {
           action: 'unbind',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
@@ -4492,7 +4552,7 @@
 
     btnForceReinject.addEventListener('click', async () => {
       try {
-        await mcpJsonForSlot('solo', 'POST', '/bridge/rules', {
+        await mcpJsonForSlot(activeSlot, 'POST', '/bridge/rules', {
           action: 'reset_session',
           conversation_id: getConversationId(),
           tab_id: TAB_ID,
@@ -4553,7 +4613,7 @@
       btnPickIgnFolder.disabled = true;
       btnPickIgnFolder.textContent = '请在系统弹窗选择文件夹...';
       try {
-        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', { action: 'pick_folder' });
+        const res = await mcpJsonForSlot(activeSlot, 'POST', '/bridge/ignored_dirs', { action: 'pick_folder' });
         if (res && !res.cancelled) {
           renderIgnoredDirsPanel(res);
           ignInfoMsg.textContent = `✅ 已将 ${(res.added || []).join(', ')} 永久写入 config.json 的 ignored_dirs。`;
@@ -4573,7 +4633,7 @@
         const raw = inpIgnDir.value.trim();
         if (!raw) throw new Error('请输入目录名、通配符或目录路径');
         const parts = raw.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
-        const res = await mcpJsonForSlot('solo', 'POST', '/bridge/ignored_dirs', {
+        const res = await mcpJsonForSlot(activeSlot, 'POST', '/bridge/ignored_dirs', {
           action: 'add',
           dirs: parts,
         });
@@ -4598,6 +4658,7 @@
     card.appendChild(info);
     card.appendChild(slotSwitchBar);
     card.appendChild(harnessSectionWrap);
+    card.appendChild(commonSectionsWrap);
     card.appendChild(soloCollapsedHint);
     card.appendChild(soloOnlyWrap);
     card.appendChild(makeSectionTitle('双槽位本地连接配置（Solo :15672 & Harness :15673 独立保存）'));

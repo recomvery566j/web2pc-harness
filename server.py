@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -46,6 +47,9 @@ from protocol_oauth import (  # noqa: E402
     verify_local_admin,
     verify_mcp_request,
 )
+from snapshot_diff import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_REL_DIRS  # noqa: E402
+from workspace_rules import WorkspaceRulesManager  # noqa: E402
+from workspaces import WorkspaceBindingManager  # noqa: E402
 
 IS_WINDOWS = os.name == "nt"
 MCP_RUNTIME_SUBDIR = "Web2Pc-harness"
@@ -99,6 +103,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ignored_dirs": [],
         "max_backup_bytes": 524288,
         "max_output_chars": 32000,
+    },
+    "workspace_rules": {
+        "enabled": True,
+        "reinject_every_calls": 20,
+        "reinject_every_output_chars": 96000,
+        "max_total_chars": 24000,
     },
     "harness": {
         "max_rework_rounds": 3,
@@ -691,10 +701,21 @@ def load_or_init_config(
         cfg.setdefault("oauth", {})["public_base_url"] = str(public_url_override).strip().rstrip("/")
 
     ws_sec = cfg.setdefault("workspace", {})
-    ws_root = str(ws_sec.get("default_dir") or ws_sec.get("root") or "").strip()
+    raw_def = str(ws_sec.get("default_dir") or "").strip()
+    raw_root = str(ws_sec.get("root") or "").strip()
+    existing_cfg_ws = ""
+    for cand in (raw_def, raw_root):
+        if cand and Path(cand).expanduser().is_dir():
+            existing_cfg_ws = cand
+            break
+    if existing_cfg_ws:
+        ws_sec["initialized"] = True
+        ws_root = existing_cfg_ws
+    else:
+        ws_root = raw_def or raw_root
     if not ws_root:
         ws_root = str(_default_clean_workspace_dir(cfg_base))
-    resolved_root = str(Path(ws_root).resolve())
+    resolved_root = str(Path(ws_root).expanduser().resolve())
     ws_sec["default_dir"] = resolved_root
     ws_sec["root"] = resolved_root
 
@@ -752,6 +773,32 @@ class JsonRpcError(Exception):
         self.data = data
 
 
+_MSYS_IGNORE_RE = re.compile(r"^/([a-zA-Z])(?:/(.*))?$")
+_ABS_DRIVE_IGNORE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+
+
+def _normalize_ignore_entry(raw: str) -> str:
+    """Normalize a user-provided directory name, glob, or relative/absolute path into an ignore pattern."""
+    s = str(raw or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s:
+        return ""
+    is_abs = bool(_ABS_DRIVE_IGNORE_RE.match(s) or _MSYS_IGNORE_RE.match(s) or s.startswith("\\\\") or s.startswith("/"))
+    norm_sep = s.replace("\\", "/").rstrip("/")
+    if not norm_sep:
+        return ""
+    if is_abs:
+        norm_sep = norm_sep.rsplit("/", 1)[-1].strip()
+    else:
+        while norm_sep.startswith("./"):
+            norm_sep = norm_sep[2:]
+        norm_sep = norm_sep.strip("/")
+    if norm_sep in ("", ".", ".."):
+        return ""
+    return norm_sep
+
+
 class HarnessMcpCore:
     """JSON-RPC 2.0 MCP protocol dispatcher backed by `HarnessOrchestrator`."""
 
@@ -762,11 +809,24 @@ class HarnessMcpCore:
         orchestrator: HarnessOrchestrator | None = None,
         bridge: BridgeLiteManager | None = None,
         start_monitor: bool = True,
+        state_dir: Path | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self.cfg = cfg
         self.started = time.time()
         self.stats: dict[str, Any] = {"requests": 0, "tool_calls": {}}
         self.lock = threading.Lock()
+
+        eff_state_dir = (
+            Path(state_dir).resolve(strict=False)
+            if state_dir is not None
+            else (Path(config_path).resolve(strict=False).parent if config_path is not None else HERE)
+        )
+        self.config_path: Path | None = (
+            Path(config_path).resolve(strict=False)
+            if config_path is not None
+            else (eff_state_dir / "config.json" if state_dir is not None else None)
+        )
 
         host, port, _ = parse_listen_config(cfg)
         loopback_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
@@ -775,6 +835,19 @@ class HarnessMcpCore:
         ws_root = Path(str((cfg.get("workspace") or {}).get("root") or HERE.parent)).resolve()
 
         self.bridge = bridge if bridge is not None else BridgeLiteManager()
+        self.workspaces = WorkspaceBindingManager(
+            ws_root,
+            store_path=eff_state_dir / ".harness_workspaces.json",
+            folder_picker=_pick_folder_winforms if IS_WINDOWS else None,
+        )
+        self.rules = WorkspaceRulesManager(
+            cfg,
+            ws_root,
+            store_path=eff_state_dir / ".harness_workspace_rules.json",
+        )
+        self.bridge.set_workspace_manager(self.workspaces)
+        self.bridge.set_rules_manager(self.rules)
+
         self.orchestrator = orchestrator or HarnessOrchestrator(
             workspace=ws_root,
             cfg=cfg,
@@ -783,6 +856,59 @@ class HarnessMcpCore:
             local_token=local_tok,
             start_monitor=start_monitor,
         )
+
+    def _effective_ignored_dirs(self) -> list[str]:
+        raw = (self.cfg.get("workspace") or {}).get("ignored_dirs") or []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def get_ignored_dirs_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "ignored_dirs": self._effective_ignored_dirs(),
+            "default_ignored": sorted(set(DEFAULT_IGNORE_DIRS) | set(DEFAULT_IGNORE_REL_DIRS)),
+            "default_workspace": str(self.workspaces.default_dir),
+        }
+
+    def persist_ignored_dirs(self, entries: list[str]) -> list[str]:
+        builtin_low = {d.lower() for d in DEFAULT_IGNORE_DIRS} | {
+            r.strip().replace("\\", "/").strip("/").lower() for r in DEFAULT_IGNORE_REL_DIRS
+        }
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in entries or ():
+            norm = _normalize_ignore_entry(raw)
+            if not norm:
+                continue
+            key = norm.lower()
+            if key in builtin_low or key in seen:
+                continue
+            seen.add(key)
+            clean.append(norm)
+
+        self.cfg.setdefault("workspace", {})["ignored_dirs"] = list(clean)
+        self.orchestrator.extra_ignore_dirs = list(clean)
+        if getattr(self.orchestrator, "readonly", None) is not None:
+            self.orchestrator.readonly.ignore_dirs = set(DEFAULT_IGNORE_DIRS) | set(clean)
+
+        cfg_file = getattr(self, "config_path", None)
+        if cfg_file is not None:
+            def update_ign(obj: dict[str, Any]) -> None:
+                obj.setdefault("workspace", {})["ignored_dirs"] = list(clean)
+            try:
+                _sync_config_file(Path(cfg_file), update_ign)
+            except OSError as exc:
+                LOG.warning("failed persisting ignored_dirs to %s: %s", cfg_file, exc)
+        return clean
+
+    def add_ignored_dirs(self, entries: list[str]) -> list[str]:
+        cur = self._effective_ignored_dirs()
+        return self.persist_ignored_dirs(cur + list(entries or ()))
+
+    def remove_ignored_dir(self, target: str) -> list[str]:
+        norm = _normalize_ignore_entry(target)
+        key = norm.lower() if norm else str(target or "").strip().lower()
+        cur = [x for x in self._effective_ignored_dirs() if x.lower() != key]
+        return self.persist_ignored_dirs(cur)
 
     def close(self) -> None:
         self.orchestrator.close()
@@ -877,7 +1003,67 @@ class HarnessMcpCore:
                 raise JsonRpcError(-32602, "arguments must be an object")
             with self.lock:
                 self.stats["tool_calls"][name] = self.stats["tool_calls"].get(name, 0) + 1
-            return self.orchestrator.call_tool(name, arguments)
+
+            caller_ctx = self.bridge.resolve_caller_context()
+            eff_ws = self.workspaces.resolve_active_dir(caller_ctx)
+            session_key = WorkspaceRulesManager.resolve_session_key(caller_ctx, mcp_session_id)
+
+            if self.orchestrator.readonly.has_tool(name):
+                try:
+                    result = self.orchestrator.call_tool(name, arguments, workspace_override=eff_ws)
+                except TypeError:
+                    result = self.orchestrator.call_tool(name, arguments)
+            elif name in ("harness_bootstrap", "harness_dispatch", "harness_dispatch_batch"):
+                if eff_ws.resolve() != self.orchestrator.workspace.resolve():
+                    active_h = self.orchestrator.get_active_harness()
+                    if active_h is None:
+                        self.orchestrator.set_workspace(eff_ws)
+                        result = self.orchestrator.call_tool(name, arguments)
+                    elif name in ("harness_dispatch", "harness_dispatch_batch"):
+                        result = {
+                            "content": [{
+                                "type": "text",
+                                "text": json.dumps({
+                                    "ok": False,
+                                    "error": "active_harness_in_other_workspace",
+                                    "active_workspace": str(self.orchestrator.workspace),
+                                    "target_workspace": str(eff_ws),
+                                    "active_harness": active_h,
+                                    "message": (
+                                        f"当前工作区 ({self.orchestrator.workspace}) 仍有未结清的活跃工单 "
+                                        f"({active_h.get('tag') or active_h.get('batch_id')})，"
+                                        f"请先调用 harness_resolve 收口后再切换到新工作区 ({eff_ws}) 派单。"
+                                    ),
+                                }, ensure_ascii=False, indent=2),
+                            }],
+                            "isError": True,
+                        }
+                    else:
+                        result = self.orchestrator.call_tool(name, arguments)
+                else:
+                    result = self.orchestrator.call_tool(name, arguments)
+            else:
+                result = self.orchestrator.call_tool(name, arguments)
+
+            if isinstance(result, dict) and isinstance(result.get("content"), list):
+                out_chars = sum(
+                    len(item.get("text") or "")
+                    for item in result["content"]
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
+                inj = self.rules.maybe_build_injection(
+                    session_key=session_key,
+                    cid=caller_ctx.get("conversation_id"),
+                    tab_id=caller_ctx.get("tab_id"),
+                    output_chars=out_chars,
+                    default_rules_dir=eff_ws,
+                )
+                if inj:
+                    result = dict(result)
+                    content_list = list(result["content"])
+                    content_list.append({"type": "text", "text": inj["text"]})
+                    result["content"] = content_list
+            return result
         if method in ("resources/list", "resources/templates/list"):
             return {"resources": [], "resourceTemplates": []}
         if method == "prompts/list":
@@ -1253,14 +1439,11 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             self._respond_text(200, self._index_html(), "text/html; charset=utf-8")
             return
         if path == "/mcp":
-            accept = self.headers.get("Accept") or ""
-            if "text/event-stream" in accept:
-                self._handle_mcp_sse_stream()
-                return
+            self.close_connection = True
             self._respond_json(
                 405,
-                {"error": "GET not supported on /mcp without Accept: text/event-stream; POST JSON-RPC there"},
-                {"Allow": "POST, DELETE, OPTIONS"},
+                {"error": "GET /mcp SSE stream is disabled; use POST /mcp"},
+                {"Allow": "POST, DELETE, OPTIONS", "Connection": "close"},
             )
             return
         if path == "/sse":
@@ -1336,9 +1519,28 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _handle_bridge_get(self, path: str) -> None:
-        bridge = self.server.core.bridge
+        core = self.server.core
+        bridge = core.bridge
         if path == "/bridge/status":
             self._respond_json(200, bridge.status_snapshot())
+            return
+        if path == "/bridge/workspaces":
+            self._respond_json(200, core.workspaces.snapshot(bridge))
+            return
+        if path == "/bridge/rules":
+            self._respond_json(200, core.rules.snapshot(bridge))
+            return
+        if path == "/bridge/ignored_dirs":
+            self._respond_json(200, core.get_ignored_dirs_snapshot())
+            return
+        if path == "/bridge/public_url":
+            oauth_cfg = core.cfg.get("oauth") or {}
+            _, port_now, _ = parse_listen_config(core.cfg)
+            self._respond_json(200, {
+                "public_base_url": str(oauth_cfg.get("public_base_url") or "").strip(),
+                "startup_tcp_check": bool(oauth_cfg.get("startup_tcp_check", False)),
+                "listen_port": port_now,
+            })
             return
         if path == "/bridge/tasks":
             qd = self._query_dict()
@@ -1359,11 +1561,21 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         self._respond_json(404, {"ok": False, "error": "bridge endpoint not found"})
 
     def _handle_bridge_post(self, path: str) -> None:
-        bridge = self.server.core.bridge
+        core = self.server.core
+        bridge = core.bridge
         try:
             payload = self._read_json_body()
             if path in ("/bridge/session", "/bridge/heartbeat"):
                 self._respond_json(200, bridge.register_session(payload))
+                return
+            if path == "/bridge/workspaces":
+                self._handle_bridge_workspaces_post(payload)
+                return
+            if path == "/bridge/rules":
+                self._handle_bridge_rules_post(payload)
+                return
+            if path == "/bridge/ignored_dirs":
+                self._handle_bridge_ignored_dirs_post(payload)
                 return
             if path == "/bridge/nudge_audit":
                 self._respond_json(200, bridge.nudge_audit(payload))
@@ -1386,6 +1598,116 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             self._respond_json(400, {"ok": False, "error": str(exc)})
             return
         self._respond_json(404, {"ok": False, "error": "bridge endpoint not found"})
+
+    def _handle_bridge_workspaces_post(self, payload: dict[str, Any]) -> None:
+        action = str(payload.get("action") or "bind").strip().lower()
+        mgr = self.server.core.workspaces
+        if action == "pick_folder":
+            res = mgr.pick_and_save_workspace(
+                conversation_id=payload.get("conversation_id"),
+                tab_id=payload.get("tab_id"),
+                bind=bool(payload.get("bind", True)),
+                scope=str(payload.get("scope") or "persistent"),
+                url=str(payload.get("url") or ""),
+                title=str(payload.get("title") or ""),
+                initial_dir=str(payload.get("initial_dir") or ""),
+            )
+            self._respond_json(200, res)
+            return
+        if action == "add_saved":
+            saved = mgr.add_saved_workspace(
+                str(payload.get("workspace_dir") or ""),
+                label=str(payload.get("label") or ""),
+            )
+            self._respond_json(200, {"ok": True, "saved": saved})
+            return
+        if action == "remove_saved":
+            removed = mgr.remove_saved_workspace(str(payload.get("workspace_dir") or ""))
+            self._respond_json(200, {"ok": True, "removed": removed})
+            return
+        if action == "bind":
+            binding = mgr.bind_workspace(
+                conversation_id=payload.get("conversation_id"),
+                tab_id=payload.get("tab_id"),
+                workspace_dir=str(payload.get("workspace_dir") or ""),
+                scope=str(payload.get("scope") or "persistent"),
+                url=str(payload.get("url") or ""),
+                title=str(payload.get("title") or ""),
+                save_to_list=bool(payload.get("save_to_list", True)),
+            )
+            self._respond_json(200, {"ok": True, "binding": binding})
+            return
+        if action == "unbind":
+            binding = mgr.unbind_workspace(
+                conversation_id=payload.get("conversation_id"),
+                tab_id=payload.get("tab_id"),
+            )
+            self._respond_json(200, {"ok": True, "binding": binding})
+            return
+        raise ValueError(f"unsupported action: {action!r}")
+
+    def _handle_bridge_rules_post(self, payload: dict[str, Any]) -> None:
+        action = str(payload.get("action") or "reset_session").strip().lower()
+        rules = self.server.core.rules
+        if action == "set_rules_dir":
+            res = rules.set_conversation_rules_dir(
+                conversation_id=payload.get("conversation_id"),
+                tab_id=payload.get("tab_id"),
+                rules_dir=str(payload.get("rules_dir") or ""),
+                scope=str(payload.get("scope") or "persistent"),
+            )
+            self._respond_json(200, {"ok": True, "result": res})
+            return
+        if action == "reset_session":
+            cleared = rules.force_reset_session(
+                conversation_id=payload.get("conversation_id"),
+                tab_id=payload.get("tab_id"),
+                session_key=payload.get("session_key"),
+            )
+            self._respond_json(200, {"ok": True, "reset": cleared})
+            return
+        raise ValueError(f"unsupported action: {action!r}")
+
+    def _handle_bridge_ignored_dirs_post(self, payload: dict[str, Any]) -> None:
+        action = str(payload.get("action") or "add").strip().lower()
+        core = self.server.core
+        if action == "pick_folder":
+            if not IS_WINDOWS:
+                raise ValueError("native folder picker is only available on Windows")
+            chosen = _pick_folder_winforms("选择要加入忽略检索列表的目录（将按目录名屏蔽）", core.orchestrator.workspace)
+            if chosen is None:
+                self._respond_json(200, {"cancelled": True, **core.get_ignored_dirs_snapshot()})
+                return
+            core.add_ignored_dirs([chosen.name])
+            self._respond_json(200, {"cancelled": False, "added": [chosen.name], **core.get_ignored_dirs_snapshot()})
+            return
+        if action == "add":
+            raw_list = payload.get("dirs")
+            items: list[str] = []
+            if isinstance(raw_list, list):
+                items.extend(str(x or "") for x in raw_list)
+            if payload.get("dir"):
+                items.append(str(payload["dir"]))
+            if not items:
+                raise ValueError("dir or dirs is required")
+            core.add_ignored_dirs(items)
+            self._respond_json(200, core.get_ignored_dirs_snapshot())
+            return
+        if action == "remove":
+            target = str(payload.get("dir") or "").strip()
+            if not target:
+                raise ValueError("dir is required")
+            core.remove_ignored_dir(target)
+            self._respond_json(200, core.get_ignored_dirs_snapshot())
+            return
+        if action == "set":
+            raw_list = payload.get("dirs")
+            if not isinstance(raw_list, list):
+                raise ValueError("dirs array is required")
+            core.persist_ignored_dirs([str(x or "") for x in raw_list])
+            self._respond_json(200, core.get_ignored_dirs_snapshot())
+            return
+        raise ValueError(f"unsupported action: {action!r}")
 
     def _handle_bridge_check_public_url_post(self, payload: dict[str, Any]) -> None:
         oauth_cfg = self.server.core.cfg.setdefault("oauth", {})
@@ -1530,6 +1852,21 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
     # `/mcp`, `/sse`, `/messages` Handlers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _log_mcp_rpc(payload: Any, resp_status: int, t0: float) -> None:
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        if isinstance(payload, dict):
+            method_name = str(payload.get("method") or "-")
+            if method_name == "tools/call":
+                params = payload.get("params")
+                tool_name = (params.get("name") if isinstance(params, dict) else None) or "-"
+                LOG.info("mcp-rpc: method=tools/call tool=%s status=%s (%dms)", tool_name, resp_status, elapsed_ms)
+            else:
+                LOG.info("mcp-rpc: method=%s status=%s (%dms)", method_name, resp_status, elapsed_ms)
+        else:
+            kind = f"batch[{len(payload)}]" if isinstance(payload, list) else type(payload).__name__
+            LOG.info("mcp-rpc: method=%s status=%s (%dms)", kind, resp_status, elapsed_ms)
+
     def _handle_mcp_post(self) -> None:
         try:
             body = self._read_body()
@@ -1545,9 +1882,11 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         want_sse = "text/event-stream" in accept and "application/json" not in accept
         incoming_sid = (self.headers.get("Mcp-Session-Id") or "").strip() or None
         session_id = incoming_sid or f"mcp-{uuid.uuid4().hex}"
+        t0 = time.perf_counter()
 
         if not want_sse:
             status, resp = self.server.core.process_payload(payload, mcp_session_id=incoming_sid)
+            self._log_mcp_rpc(payload, status, t0)
             if resp is None:
                 self.send_response(202)
                 self._cors_headers()
@@ -1566,6 +1905,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                 st, rp = self.server.core.process_payload(payload, mcp_session_id=incoming_sid)
                 holder["status"], holder["resp"] = st, rp
             except Exception as exc:  # noqa: BLE001
+                holder["status"] = 500
                 holder["resp"] = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(exc)}}
             finally:
                 outcome.put(True)
@@ -1579,6 +1919,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                     break
                 except queue.Empty:
                     self._sse_ping()
+            self._log_mcp_rpc(payload, int(holder["status"]), t0)
             if holder["resp"] is not None:
                 self._sse_send(holder["resp"])
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1691,9 +2032,12 @@ def make_server(
     config_path: Path | None = None,
 ) -> tuple[HarnessHTTPServer, str, int]:
     host, port, retry_sec = parse_listen_config(cfg)
-    mcp_core = core or HarnessMcpCore(cfg)
+    eff_state_dir = oauth_state_dir or (Path(config_path).resolve(strict=False).parent if config_path else None)
+    mcp_core = core or HarnessMcpCore(cfg, state_dir=eff_state_dir, config_path=config_path)
     if config_path is not None:
         mcp_core.config_path = Path(config_path)  # type: ignore[attr-defined]
+    elif getattr(mcp_core, "config_path", None) is None and eff_state_dir is not None:
+        mcp_core.config_path = Path(eff_state_dir).resolve(strict=False) / "config.json"  # type: ignore[attr-defined]
     deadline = time.time() + max(0, retry_sec)
     while True:
         try:

@@ -352,14 +352,40 @@ def _resolve_executable(exe: str, workspace: Path | None = None) -> str | None:
     return None
 
 
-def normalize_spawn_argv(argv: list[str], workspace: Path | None = None) -> tuple[list[str] | None, str | None]:
+def _is_npm_shim_script(path: Path) -> bool:
+    """Return True if `.cmd`/`.bat`/`.ps1` looks like an npm/pnpm/yarn Node shim."""
+    try:
+        p = path if isinstance(path, Path) else Path(path)
+        if p.suffix.lower() not in (".cmd", ".bat", ".ps1"):
+            return False
+        with open(p, "rb") as fh:
+            head = fh.read(4096)
+        low = head.decode("utf-8", "replace").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(
+        marker in low
+        for marker in ("node_modules", "%~dp0\\node", "$basedir/node", "node_exe")
+    )
+
+
+def normalize_spawn_argv(
+    argv: list[str],
+    workspace: Path | None = None,
+    *,
+    shell_mode: str = "auto",
+    prefer_stdio: bool = False,
+) -> tuple[list[str] | None, str | None]:
     """
     Validate and normalize argv for `subprocess.Popen(..., shell=False)`.
     On Windows:
-      - `.ps1` scripts are wrapped with `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <path>`.
-      - If `shutil.which` resolves a `.cmd`/`.bat` shim alongside a sibling `.ps1` shim (e.g. npm global CLIs like `dsh` / `acpx`),
-        prefer the `.ps1` shim via PowerShell `-File` so arbitrary multiline prompt arguments never pass through `cmd.exe` parsing!
-      - Explicit `.cmd`/`.bat` without sibling `.ps1` uses `[comspec, "/d", "/c", resolved, ...]`.
+      - `shell_mode`: `"auto"` (default), `"cmd"`, or `"powershell"` (case-insensitive).
+      - When `prefer_stdio=True` (all `acp_stdio` probe/deep_probe/run calls), or `shell_mode == "cmd"`,
+        or `_is_npm_shim_script` is True (with `shell_mode != "powershell"`):
+        prefer sibling `.cmd`/`.bat` over `.ps1` and launch via `[comspec, "/d", "/c", resolved, ...]`
+        so JSON-RPC `stdin` streams cleanly to `node.exe`.
+      - Otherwise in `"auto"`/`"powershell"` mode, `.ps1` (or `.cmd`/`.bat` with a sibling non-npm `.ps1`)
+        is wrapped with `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <path>`.
     """
     if not isinstance(argv, list) or not argv:
         return None, "argv must be a non-empty list of strings"
@@ -368,15 +394,36 @@ def normalize_spawn_argv(argv: list[str], workspace: Path | None = None) -> tupl
     if not resolved0:
         return None, f"executable not found: {str_argv[0]}"
 
+    mode = str(shell_mode or "auto").strip().lower()
+    if mode not in ("auto", "cmd", "powershell"):
+        mode = "auto"
+
     rest = str_argv[1:]
     if IS_WINDOWS:
         res_path = Path(resolved0)
         suffix_low = res_path.suffix.lower()
-        if suffix_low in (".cmd", ".bat"):
-            sibling_ps1 = res_path.with_suffix(".ps1")
-            if sibling_ps1.is_file():
+        sibling_ps1 = res_path.with_suffix(".ps1")
+        is_npm_shim = _is_npm_shim_script(res_path) or (
+            suffix_low in (".cmd", ".bat") and sibling_ps1.is_file() and _is_npm_shim_script(sibling_ps1)
+        )
+        use_cmd_mode = bool(prefer_stdio) or mode == "cmd" or (is_npm_shim and mode != "powershell")
+
+        if use_cmd_mode:
+            if suffix_low == ".ps1":
+                for ext in (".cmd", ".bat"):
+                    sib_cmd = res_path.with_suffix(ext)
+                    if sib_cmd.is_file():
+                        resolved0 = str(sib_cmd)
+                        suffix_low = ext
+                        break
+            if suffix_low in (".cmd", ".bat"):
+                comspec = os.environ.get("COMSPEC") or _resolve_executable("cmd.exe") or "cmd.exe"
+                return [comspec, "/d", "/c", resolved0, *rest], None
+        else:
+            if suffix_low in (".cmd", ".bat") and sibling_ps1.is_file():
                 resolved0 = str(sibling_ps1)
                 suffix_low = ".ps1"
+
         if suffix_low == ".ps1":
             pwsh = _resolve_executable("powershell.exe") or "powershell.exe"
             return [
@@ -612,6 +659,7 @@ class DriverRegistry:
         on_driver_log: Callable[[str, int, str, str], None] | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve(strict=False)
+        self._fallback_workspace = self.workspace
         self.config: dict[str, Any] = dict(config or {})
         self.server_base_url = (server_base_url or "http://127.0.0.1:15673").rstrip("/")
         self.local_token = str(local_token or "")
@@ -625,6 +673,7 @@ class DriverRegistry:
         self._pending_gates: dict[tuple[str, int], _PendingInteraction] = {}
         self._external_reports: set[tuple[str, int]] = set()
         self._detected_models: dict[str, str] = {}
+        self._probe_latency_ms: dict[str, int] = {}
 
     def set_workspace(self, workspace: Path) -> None:
         with self._lock:
@@ -684,6 +733,11 @@ class DriverRegistry:
     def _load_worker_profile(self) -> dict[str, Any]:
         prof_path = self.workspace / ".harness" / "worker_profile.json"
         data = read_json_safe(prof_path, default={})
+        if (not isinstance(data, dict) or not data) and self._fallback_workspace != self.workspace:
+            fb_path = self._fallback_workspace / ".harness" / "worker_profile.json"
+            fb_data = read_json_safe(fb_path, default={})
+            if isinstance(fb_data, dict) and fb_data:
+                data = fb_data
         return data if isinstance(data, dict) else {}
 
     def _file_mtime_ns(self, path: Path) -> int:
@@ -740,6 +794,10 @@ class DriverRegistry:
         """0-Token static probe across 4 tracks: host_bridge, acp_stdio, spawn_cli, mailbox_wait."""
         now = time.time()
         prof_path = self.workspace / ".harness" / "worker_profile.json"
+        if not prof_path.is_file() and self._fallback_workspace != self.workspace:
+            fb_prof = self._fallback_workspace / ".harness" / "worker_profile.json"
+            if fb_prof.is_file():
+                prof_path = fb_prof
         waiters_path = self.workspace / ".harness" / "runtime" / "waiters.json"
         profile = self._load_worker_profile()
         hb_cfg = self._merged_track_cfg("host_bridge", profile)
@@ -951,7 +1009,12 @@ class DriverRegistry:
                 "reason": "no ACP binary (acpx/dsh/codex-acp/claude-agent-acp) found",
                 "detail": {"argv": raw_argv},
             }
-        norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace)
+        norm_argv, err = normalize_spawn_argv(
+            raw_argv,
+            workspace=self.workspace,
+            shell_mode=str(merged.get("shell_mode") or "auto"),
+            prefer_stdio=True,
+        )
         if err or not norm_argv:
             return {
                 "tier": "L3",
@@ -999,7 +1062,11 @@ class DriverRegistry:
                 "reason": "spawn_cli argv not configured",
                 "detail": {},
             }
-        norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace)
+        norm_argv, err = normalize_spawn_argv(
+            raw_argv,
+            workspace=self.workspace,
+            shell_mode=str(cfg.get("shell_mode") or "auto"),
+        )
         if err or not norm_argv:
             return {
                 "tier": "L2",
@@ -1163,6 +1230,7 @@ class DriverRegistry:
 
         with self._lock:
             detected_models = dict(self._detected_models)
+            probe_latencies = dict(self._probe_latency_ms)
 
         default_names = {
             "host_bridge": "Host Bridge (GUI)",
@@ -1208,7 +1276,12 @@ class DriverRegistry:
                 ready = False
                 reason = str(w.get("reason") or "disabled by configuration")
             elif drv in ("acp_stdio", "spawn_cli") and isinstance(w.get("argv"), list) and w["argv"]:
-                norm_argv, err = normalize_spawn_argv([str(x) for x in w["argv"]], workspace=self.workspace)
+                norm_argv, err = normalize_spawn_argv(
+                    [str(x) for x in w["argv"]],
+                    workspace=self.workspace,
+                    shell_mode=str(track_cfg.get("shell_mode") or "auto"),
+                    prefer_stdio=(drv == "acp_stdio"),
+                )
                 if err or not norm_argv:
                     avail = False
                     ready = False
@@ -1244,7 +1317,7 @@ class DriverRegistry:
                 or (detected_models.get(drv) if not has_custom_argv else "")
                 or ""
             )
-            return {
+            entry: dict[str, Any] = {
                 "worker_id": wid,
                 "name": str(w.get("name") or default_names.get(wid, wid)),
                 "driver": drv,
@@ -1256,6 +1329,11 @@ class DriverRegistry:
                 "model_id": model_hint,
                 "reason": reason,
             }
+            if wid in probe_latencies:
+                entry["probe_latency_ms"] = probe_latencies[wid]
+            elif not has_custom_argv and drv in probe_latencies:
+                entry["probe_latency_ms"] = probe_latencies[drv]
+            return entry
 
         roster: list[dict[str, Any]] = []
         for track_name in standard_tracks:
@@ -1272,20 +1350,21 @@ class DriverRegistry:
                 or detected_models.get(track_name)
                 or ""
             )
-            roster.append(
-                {
-                    "worker_id": track_name,
-                    "name": str(cfg.get("name") or default_names[track_name]),
-                    "driver": track_name,
-                    "tier": str(track_info.get("tier") or TIER_BY_DRIVER[track_name]),
-                    "ready": bool(track_info.get("ready", False)),
-                    "available": bool(track_info.get("available", False)),
-                    "concurrency": _default_concurrency(track_name, cfg, track_info),
-                    "capabilities": caps,
-                    "model_id": model_hint,
-                    "reason": str(track_info.get("reason") or ""),
-                }
-            )
+            entry = {
+                "worker_id": track_name,
+                "name": str(cfg.get("name") or default_names[track_name]),
+                "driver": track_name,
+                "tier": str(track_info.get("tier") or TIER_BY_DRIVER[track_name]),
+                "ready": bool(track_info.get("ready", False)),
+                "available": bool(track_info.get("available", False)),
+                "concurrency": _default_concurrency(track_name, cfg, track_info),
+                "capabilities": caps,
+                "model_id": model_hint,
+                "reason": str(track_info.get("reason") or ""),
+            }
+            if track_name in probe_latencies:
+                entry["probe_latency_ms"] = probe_latencies[track_name]
+            roster.append(entry)
 
         for w in custom_workers:
             wid = str(w.get("worker_id") or w.get("id") or "").strip()
@@ -1313,7 +1392,7 @@ class DriverRegistry:
     def deep_probe(
         self,
         driver_name: str | None = None,
-        timeout_sec: float = 25.0,
+        timeout_sec: float = 60.0,
     ) -> dict:
         """On-demand real connectivity / model probe (NEVER called by probe_all)."""
         t0 = time.monotonic()
@@ -1335,10 +1414,18 @@ class DriverRegistry:
 
         def _finish(drv: str, res: dict[str, Any]) -> dict[str, Any]:
             latency_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            ok_flag = bool(res.get("ok", False))
+            if ok_flag and drv in TIER_BY_DRIVER:
+                with self._lock:
+                    self._probe_latency_ms[str(drv)] = latency_ms
+                    if isinstance(worker_override, dict):
+                        wid = str(worker_override.get("worker_id") or worker_override.get("id") or "").strip()
+                        if wid:
+                            self._probe_latency_ms[wid] = latency_ms
             return {
-                "ok": bool(res.get("ok", False)),
+                "ok": ok_flag,
                 "driver": str(drv),
-                "kind": str(res.get("kind") or ("ok" if res.get("ok") else "unreachable")),
+                "kind": str(res.get("kind") or ("ok" if ok_flag else "unreachable")),
                 "reason": str(res.get("reason") or ""),
                 "model_id": str(res.get("model_id") or ""),
                 "latency_ms": latency_ms,
@@ -1350,14 +1437,29 @@ class DriverRegistry:
             res = _classify(exception=ConnectionError(err_msg))
             return _finish(str(driver_name or "none"), res)
 
+        cfg = self._merged_track_cfg(chosen, profile, cfg_override=worker_override)
+        eff_timeout = float(timeout_sec)
+        if timeout_sec == 60.0 and cfg.get("deep_probe_timeout_sec") is not None:
+            try:
+                eff_timeout = max(1.0, float(cfg["deep_probe_timeout_sec"]))
+            except (TypeError, ValueError):
+                pass
+
         if chosen == "acp_stdio":
-            return _finish("acp_stdio", self._deep_probe_acp_stdio(profile, worker_override, timeout_sec, _classify))
+            return _finish("acp_stdio", self._deep_probe_acp_stdio(profile, worker_override, eff_timeout, _classify))
         if chosen == "host_bridge":
-            return _finish("host_bridge", self._deep_probe_host_bridge(profile, worker_override, timeout_sec, _classify))
+            return _finish("host_bridge", self._deep_probe_host_bridge(profile, worker_override, eff_timeout, _classify))
         if chosen == "spawn_cli":
             raw_argv = self._resolve_spawn_cli_argv(profile, cfg_override=worker_override)
-            norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace) if raw_argv else (None, "spawn_cli argv not configured")
-            cfg = self._merged_track_cfg("spawn_cli", profile, cfg_override=worker_override)
+            norm_argv, err = (
+                normalize_spawn_argv(
+                    raw_argv,
+                    workspace=self.workspace,
+                    shell_mode=str(cfg.get("shell_mode") or "auto"),
+                )
+                if raw_argv
+                else (None, "spawn_cli argv not configured")
+            )
             if cfg.get("enabled") is False:
                 res = _classify(exception=ConnectionError("spawn_cli disabled"))
             elif err or not norm_argv:
@@ -1450,7 +1552,12 @@ class DriverRegistry:
         raw_argv, exe_path, _ = self._resolve_acp_argv(profile, cfg_override=worker_override)
         if not raw_argv or not exe_path:
             return classify_fn(exception=FileNotFoundError("no ACP executable configured or discovered"))
-        norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace)
+        norm_argv, err = normalize_spawn_argv(
+            raw_argv,
+            workspace=self.workspace,
+            shell_mode=str(cfg.get("shell_mode") or "auto"),
+            prefer_stdio=True,
+        )
         if err or not norm_argv:
             return classify_fn(exception=FileNotFoundError(err or "failed to normalize ACP argv"))
 
@@ -1871,7 +1978,11 @@ class DriverRegistry:
         if cfg.get("append_prompt") is True:
             substituted_argv.extend(["--", prompt_markdown])
 
-        norm_argv, err = normalize_spawn_argv(substituted_argv, workspace=self.workspace)
+        norm_argv, err = normalize_spawn_argv(
+            substituted_argv,
+            workspace=self.workspace,
+            shell_mode=str(cfg.get("shell_mode") or "auto"),
+        )
         if err or not norm_argv:
             return {
                 "ok": False,
@@ -2148,7 +2259,12 @@ class DriverRegistry:
                 "worker_session_id": None,
                 "error": "no ACP executable configured or discovered",
             }
-        norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace)
+        norm_argv, err = normalize_spawn_argv(
+            raw_argv,
+            workspace=self.workspace,
+            shell_mode=str(cfg.get("shell_mode") or "auto"),
+            prefer_stdio=True,
+        )
         if err or not norm_argv:
             return {
                 "ok": False,
@@ -2178,6 +2294,8 @@ class DriverRegistry:
         idle_timeout = float(cfg.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC))
         wall_timeout = float(cfg.get("wall_timeout_sec", DEFAULT_WALL_TIMEOUT_SEC))
         handshake_timeout = float(cfg.get("handshake_timeout_sec", 15.0))
+        include_thoughts = bool(cfg.get("include_thoughts", False))
+        log_thoughts = bool(cfg.get("log_thoughts", False))
 
         raw_log_path.write_text("", encoding="utf-8")
         try:
@@ -2241,6 +2359,8 @@ class DriverRegistry:
                 "rel_raw_log": rel_raw_log,
                 "idle_timeout": idle_timeout,
                 "wall_timeout": wall_timeout,
+                "include_thoughts": include_thoughts,
+                "log_thoughts": log_thoughts,
                 "abort_event": abort_event,
                 "handshake_done": handshake_done,
                 "handshake_state": handshake_state,
@@ -2296,16 +2416,15 @@ class DriverRegistry:
             except OSError:
                 return False
 
+    _ACP_THOUGHT_KINDS: tuple[str, ...] = (
+        "agent_thought_chunk",
+        "thought_chunk",
+        "reasoning_chunk",
+        "thought",
+    )
+
     @staticmethod
-    def _extract_acp_update_text(params: Any) -> str:
-        """Extract streamed assistant text from diverse ACP `session/update` payload shapes."""
-        if not isinstance(params, dict):
-            return ""
-        upd = params.get("update") if isinstance(params.get("update"), dict) else params
-        kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
-        # Ignore echoed user message chunks if tagged
-        if kind == "user_message_chunk":
-            return ""
+    def _extract_acp_content_text(upd: dict[str, Any]) -> str:
         content = upd.get("content")
         if isinstance(content, dict):
             if content.get("type") in (None, "text") and isinstance(content.get("text"), str):
@@ -2322,6 +2441,31 @@ class DriverRegistry:
             if isinstance(upd.get(key), str):
                 return upd[key]
         return ""
+
+    @staticmethod
+    def _extract_acp_update_text(params: Any, *, include_thoughts: bool = False) -> str:
+        """Extract streamed assistant text from diverse ACP `session/update` payload shapes."""
+        if not isinstance(params, dict):
+            return ""
+        upd = params.get("update") if isinstance(params.get("update"), dict) else params
+        kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
+        # Ignore echoed user message chunks and (by default) reasoning/thought chunks
+        if kind == "user_message_chunk":
+            return ""
+        if not include_thoughts and kind in DriverRegistry._ACP_THOUGHT_KINDS:
+            return ""
+        return DriverRegistry._extract_acp_content_text(upd)
+
+    @staticmethod
+    def _extract_acp_thought_text(params: Any) -> str:
+        """Extract reasoning/thought chunk text from ACP `session/update` payload."""
+        if not isinstance(params, dict):
+            return ""
+        upd = params.get("update") if isinstance(params.get("update"), dict) else params
+        kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
+        if kind not in DriverRegistry._ACP_THOUGHT_KINDS:
+            return ""
+        return DriverRegistry._extract_acp_content_text(upd)
 
     @staticmethod
     def _extract_acp_result_text(result: Any) -> str:
@@ -2426,6 +2570,8 @@ class DriverRegistry:
         rel_raw_log: str,
         idle_timeout: float,
         wall_timeout: float,
+        include_thoughts: bool = False,
+        log_thoughts: bool = False,
         abort_event: threading.Event,
         handshake_done: threading.Event,
         handshake_state: dict[str, Any],
@@ -2521,16 +2667,22 @@ class DriverRegistry:
                         method = str(msg.get("method") or "")
                         if method in ("session/update", "notifications/message"):
                             params = msg.get("params")
-                            piece = self._extract_acp_update_text(params)
+                            piece = self._extract_acp_update_text(params, include_thoughts=include_thoughts)
                             if piece:
                                 assistant_chunks.append(piece)
                                 for ln in piece.splitlines():
                                     if ln:
                                         self._emit_log(tag, round_num, "acp", ln)
                             else:
-                                tool_ln = self._extract_acp_tool_update_line(params)
-                                if tool_ln:
-                                    self._emit_log(tag, round_num, "acp", tool_ln)
+                                thought_piece = self._extract_acp_thought_text(params) if log_thoughts else ""
+                                if thought_piece:
+                                    for ln in thought_piece.splitlines():
+                                        if ln:
+                                            self._emit_log(tag, round_num, "thought", ln)
+                                else:
+                                    tool_ln = self._extract_acp_tool_update_line(params)
+                                    if tool_ln:
+                                        self._emit_log(tag, round_num, "acp", tool_ln)
                         continue
 
                     # 3. JSON-RPC Response ('id' without 'method')

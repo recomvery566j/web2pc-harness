@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 LOG = logging.getLogger("pc-harness-mcp.bridge")
@@ -41,10 +42,14 @@ class BridgeLiteManager:
         on_nudge_audit: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         tab_ttl_sec: float = 30.0,
         task_ttl_sec: float = 1800.0,
+        workspace_mgr: Any = None,
+        rules_mgr: Any = None,
     ) -> None:
         self._get_active_harness = get_active_harness
         self._on_cid_bound = on_cid_bound
         self._on_nudge_audit = on_nudge_audit
+        self.workspace_mgr = workspace_mgr
+        self.rules_mgr = rules_mgr
         self.tab_ttl_sec = max(5.0, float(tab_ttl_sec))
         self.task_ttl_sec = max(60.0, float(task_ttl_sec))
 
@@ -62,6 +67,64 @@ class BridgeLiteManager:
 
     def set_nudge_callback(self, cb: Callable[[dict[str, Any]], dict[str, Any]] | None) -> None:
         self._on_nudge_audit = cb
+
+    def set_workspace_manager(self, mgr: Any) -> None:
+        self.workspace_mgr = mgr
+
+    def set_rules_manager(self, mgr: Any) -> None:
+        self.rules_mgr = mgr
+
+    def resolve_caller_context(self) -> dict[str, str | None]:
+        """Return `{conversation_id, tab_id}` prioritizing a unique generating tab, else active tab."""
+        now = time.time()
+        with self.lock:
+            self._prune_locked(now)
+            gen_tabs = [t for t in self.tabs.values() if t.get("is_generating")]
+            if len(gen_tabs) == 1:
+                gt = gen_tabs[0]
+                return {
+                    "conversation_id": gt.get("conversation_id") or None,
+                    "tab_id": gt.get("tab_id") or None,
+                }
+            if self.active_tab_id and self.active_tab_id in self.tabs:
+                at = self.tabs[self.active_tab_id]
+                return {
+                    "conversation_id": at.get("conversation_id") or self.active_conversation_id,
+                    "tab_id": at.get("tab_id") or self.active_tab_id,
+                }
+            return {
+                "conversation_id": self.active_conversation_id,
+                "tab_id": self.active_tab_id,
+            }
+
+    def _build_workspace_and_rules_meta(
+        self,
+        *,
+        cid: str | None,
+        tab_id: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        ws_info: dict[str, Any] | None = None
+        eff_ws: Path | None = None
+        if self.workspace_mgr is not None:
+            try:
+                ws_info = self.workspace_mgr.get_effective_workspace(cid=cid, tab_id=tab_id)
+                if ws_info and ws_info.get("workspace_dir"):
+                    eff_ws = Path(ws_info["workspace_dir"])
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("get_effective_workspace failed: %s", exc)
+        rules_status: dict[str, Any] | None = None
+        if self.rules_mgr is not None:
+            try:
+                skey = f"cid:{cid}" if cid else f"tab:{tab_id}"
+                rules_status = self.rules_mgr.peek_status(
+                    session_key=skey,
+                    cid=cid,
+                    tab_id=tab_id,
+                    default_rules_dir=eff_ws,
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("rules peek_status failed: %s", exc)
+        return ws_info, rules_status
 
     def _get_active_harness_safe(self) -> dict[str, Any] | None:
         if self._get_active_harness is None:
@@ -138,9 +201,11 @@ class BridgeLiteManager:
 
         now = time.time()
         cid_changed = False
+        prev_cid: str | None = None
         with self.lock:
             self._prune_locked(now)
             prev = self.tabs.get(tab_id)
+            prev_cid = prev.get("conversation_id") if prev else None
             rec = {
                 "tab_id": tab_id,
                 "conversation_id": cid,
@@ -172,12 +237,30 @@ class BridgeLiteManager:
             if cid:
                 resolved_ids = self._rebind_awaiting_tasks_locked(tab_id, cid, now)
 
+        if self.workspace_mgr is not None:
+            try:
+                if cid:
+                    self.workspace_mgr.bind_tab_to_conversation(tab_id, cid, url=url, title=rec["title"])
+                elif prev_cid:
+                    self.workspace_mgr.bind_tab_to_conversation(tab_id, None, url=url, title=rec["title"])
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("workspace_mgr.bind_tab_to_conversation failed: %s", exc)
+        if self.rules_mgr is not None:
+            try:
+                if cid:
+                    self.rules_mgr.bind_tab_to_conversation(tab_id, cid)
+                elif prev_cid:
+                    self.rules_mgr.bind_tab_to_conversation(tab_id, None)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("rules_mgr.bind_tab_to_conversation failed: %s", exc)
+
         if cid and (cid_changed or resolved_ids) and self._on_cid_bound is not None:
             try:
                 self._on_cid_bound(tab_id, cid)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("on_cid_bound callback failed: %s", exc)
 
+        ws_info, rules_status = self._build_workspace_and_rules_meta(cid=cid, tab_id=tab_id)
         return {
             "ok": True,
             "tab_id": tab_id,
@@ -185,6 +268,9 @@ class BridgeLiteManager:
             "active_conversation_id": self.active_conversation_id,
             "resolved_tasks": resolved_ids,
             "active_harness": self._get_active_harness_safe(),
+            "workspace": ws_info,
+            "workspace_binding": ws_info,
+            "rules_status": rules_status,
         }
 
     # Alias for pc-work-mcp userscript compatibility (`/bridge/heartbeat`)
@@ -405,12 +491,24 @@ class BridgeLiteManager:
                     actions.append({"action": task["kind"], "task": pub})
                     break
 
-        if newly_bound_cid and cid and self._on_cid_bound is not None:
-            try:
-                self._on_cid_bound(clean_tab, cid)
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning("on_cid_bound callback failed during poll: %s", exc)
+        if newly_bound_cid and cid:
+            if self.workspace_mgr is not None:
+                try:
+                    self.workspace_mgr.bind_tab_to_conversation(clean_tab, cid)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("workspace_mgr.bind_tab_to_conversation failed during poll: %s", exc)
+            if self.rules_mgr is not None:
+                try:
+                    self.rules_mgr.bind_tab_to_conversation(clean_tab, cid)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("rules_mgr.bind_tab_to_conversation failed during poll: %s", exc)
+            if self._on_cid_bound is not None:
+                try:
+                    self._on_cid_bound(clean_tab, cid)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("on_cid_bound callback failed during poll: %s", exc)
 
+        ws_info, rules_status = self._build_workspace_and_rules_meta(cid=cid, tab_id=clean_tab)
         return {
             "ok": True,
             "tab_id": clean_tab,
@@ -418,6 +516,9 @@ class BridgeLiteManager:
             "tasks": claimed_tasks,
             "actions": actions,
             "active_harness": self._get_active_harness_safe(),
+            "workspace": ws_info,
+            "workspace_binding": ws_info,
+            "rules_status": rules_status,
         }
 
     def complete_task(self, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

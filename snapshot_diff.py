@@ -19,12 +19,22 @@ DEFAULT_IGNORE_DIRS: set[str] = {
     ".git", ".harness", ".mcp_snapshots", ".tmp_outputs", "__pycache__",
     "node_modules", ".venv", "venv", "dist", "build", ".pytest_cache", ".mypy_cache",
 }
+DEFAULT_IGNORE_REL_DIRS: tuple[str, ...] = (
+    "runtime/cache",
+    "Web2Pc-harness/logs",
+    "Gemini-Windows-Mcp/logs",
+)
 DEFAULT_IGNORE_FILES: set[str] = {
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "Cargo.lock", "poetry.lock",
 }
 DEFAULT_IGNORE_GLOBS: tuple[str, ...] = ("*.min.js", "*.min.css", "*.map", "*.pyc", "*.pyo")
 
 _DEFAULT_IGNORE_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in DEFAULT_IGNORE_DIRS)
+_DEFAULT_IGNORE_REL_DIRS_LOWER: tuple[str, ...] = tuple(
+    p.strip().replace("\\", "/").strip("/").lower()
+    for p in DEFAULT_IGNORE_REL_DIRS
+    if p.strip().replace("\\", "/").strip("/")
+)
 _DEFAULT_IGNORE_FILES_LOWER: frozenset[str] = frozenset(f.lower() for f in DEFAULT_IGNORE_FILES)
 _BINARY_SAMPLE_BYTES = 8192
 _HASH_CHUNK_BYTES = 65536
@@ -119,6 +129,9 @@ def _should_ignore_dir(dirname: str, rel_dir_posix: str, extra_patterns: list[st
         return True
     cand_rel = dirname if rel_dir_posix == "." else f"{rel_dir_posix}/{dirname}"
     cand_rel_low = cand_rel.lower()
+    for rel_pat in _DEFAULT_IGNORE_REL_DIRS_LOWER:
+        if cand_rel_low == rel_pat or cand_rel_low.endswith("/" + rel_pat):
+            return True
     for pat in extra_patterns:
         pat_low = pat.lower()
         if "/" in pat_low:
@@ -133,6 +146,17 @@ def _should_ignore_dir(dirname: str, rel_dir_posix: str, extra_patterns: list[st
                     return True
             elif d_low == pat_low:
                 return True
+    return False
+
+
+def _is_rel_ignored(rel_posix: str, extra_patterns: list[str]) -> bool:
+    """Return True if any parent directory of `rel_posix` is ignored by default or extra patterns."""
+    parts = rel_posix.split("/")[:-1]
+    cur_rel = "."
+    for d in parts:
+        if _should_ignore_dir(d, cur_rel, extra_patterns):
+            return True
+        cur_rel = d if cur_rel == "." else f"{cur_rel}/{d}"
     return False
 
 
@@ -835,12 +859,14 @@ def compute_audit_diff(
     max_lines_per_file: int = 120,
     *,
     sibling_scopes: list[str] | None = None,
+    extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """
     Compares current workspace files against <workspace>/.harness/snapshots/<tag>_r<round_num>/manifest.json.
     Works with NO .git directory and ignores dirty files that were unmodified since snapshot capture.
     When `sibling_scopes` is provided and `scope_files` is non-empty, changed files outside `scope_files`
     that match `sibling_scopes` are recorded in `sibling_scoped_files` and excluded from this task's diff/stats.
+    `extra_ignore_dirs` merges with `manifest["extra_ignore_dirs"]` so updated ignore lists apply immediately.
     """
     ws_root = Path(workspace).resolve()
     try:
@@ -882,8 +908,16 @@ def compute_audit_diff(
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    baseline_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
-    extra_patterns = _normalize_extra_ignore_dirs(manifest.get("extra_ignore_dirs"))
+    raw_baseline_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
+    merged_extra = list(manifest.get("extra_ignore_dirs") or ())
+    if extra_ignore_dirs:
+        merged_extra.extend(extra_ignore_dirs)
+    extra_patterns = _normalize_extra_ignore_dirs(merged_extra)
+    baseline_files: dict[str, dict[str, Any]] = {
+        rel: meta
+        for rel, meta in raw_baseline_files.items()
+        if not _is_rel_ignored(rel, extra_patterns)
+    }
     max_backup_bytes = int(manifest.get("max_backup_bytes") or 524_288)
 
     current_files, _ = _scan_workspace(ws_root, extra_patterns, capture_bytes_limit=-1)
@@ -1063,6 +1097,7 @@ def rollback_to_baseline(
     *,
     only_files: list[str] | None = None,
     exclude_scopes: list[str] | None = None,
+    extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """
     Deletes files added since snapshot <tag>_r<round_num>, and restores modified/deleted files
@@ -1070,6 +1105,7 @@ def rollback_to_baseline(
     If `only_files` is given, only operates on paths matching `only_files`.
     If `exclude_scopes` is given, never deletes or overwrites paths matching `exclude_scopes`,
     recording them in `skipped_sibling_files`.
+    `extra_ignore_dirs` merges with `manifest["extra_ignore_dirs"]`.
     """
     ws_root = Path(workspace).resolve()
     try:
@@ -1097,8 +1133,16 @@ def rollback_to_baseline(
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    baseline_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
-    extra_patterns = _normalize_extra_ignore_dirs(manifest.get("extra_ignore_dirs"))
+    raw_baseline_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
+    merged_extra = list(manifest.get("extra_ignore_dirs") or ())
+    if extra_ignore_dirs:
+        merged_extra.extend(extra_ignore_dirs)
+    extra_patterns = _normalize_extra_ignore_dirs(merged_extra)
+    baseline_files: dict[str, dict[str, Any]] = {
+        rel: meta
+        for rel, meta in raw_baseline_files.items()
+        if not _is_rel_ignored(rel, extra_patterns)
+    }
 
     only_patterns = _normalize_scope_patterns(only_files)
     exclude_patterns = _normalize_scope_patterns(exclude_scopes)

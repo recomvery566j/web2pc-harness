@@ -26,6 +26,12 @@
     "max_backup_bytes": 524288,
     "max_output_chars": 32000
   },
+  "workspace_rules": {
+    "enabled": true,
+    "reinject_every_calls": 20,
+    "reinject_every_output_chars": 96000,
+    "max_total_chars": 24000
+  },
   "harness": {
     "max_rework_rounds": 3,
     "idle_timeout_sec": 600,

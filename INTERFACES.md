@@ -190,9 +190,14 @@ def compute_audit_diff(
     max_lines_per_file: int = 120,
     *,
     sibling_scopes: list[str] | None = None,
+    extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """
-    Backward compatible! When `sibling_scopes` is provided (union of `scope_files` belonging to
+    Backward compatible!
+    Note: `DEFAULT_IGNORE_DIRS` (`.git`, `.harness`, `.mcp_snapshots`, `.tmp_outputs`, `__pycache__`,
+    `node_modules`, `.venv`, etc.), `DEFAULT_IGNORE_REL_DIRS` (`runtime/cache`), and `workspace.ignored_dirs`
+    (passed via `extra_ignore_dirs`) are excluded from snapshots and diff audits by default.
+    When `sibling_scopes` is provided (union of `scope_files` belonging to
     concurrently active/completed sibling tasks in the same batch/session):
       - Any changed file that does NOT match `scope_files` (when scope_files is non-empty)
         AND DOES match `sibling_scopes` is placed into `"sibling_scoped_files": list[str]`
@@ -209,6 +214,7 @@ def rollback_to_baseline(
     *,
     only_files: list[str] | None = None,
     exclude_scopes: list[str] | None = None,
+    extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """
     Backward compatible!
@@ -264,7 +270,7 @@ class DriverRegistry:
     def deep_probe(
         self,
         driver_name: str | None = None,
-        timeout_sec: float = 25.0,
+        timeout_sec: float = 60.0,
     ) -> dict:
         """
         On-demand real connectivity / model probe (ONLY called when user/master passes deep_probe=True).

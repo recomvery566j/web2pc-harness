@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -1215,6 +1216,201 @@ class TestDriversAndProbe(unittest.TestCase):
         while reg._active_runs and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(reg._active_runs, {})
+
+    def test_npm_shim_and_prefer_stdio_shell_mode_wrapping(self) -> None:
+        if drivers.IS_WINDOWS:
+            npm_dir = self.ws / "npm_bin"
+            npm_dir.mkdir(parents=True, exist_ok=True)
+            npm_cmd = npm_dir / "dsh.cmd"
+            npm_ps1 = npm_dir / "dsh.ps1"
+            npm_cmd.write_text(
+                "@ECHO off\r\nSET \"NODE_EXE=%~dp0\\node.exe\"\r\n\"%NODE_EXE%\" \"%~dp0\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js\" %*\r\n",
+                encoding="utf-8",
+            )
+            npm_ps1.write_text(
+                "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n"
+                "& \"$basedir/node.exe\" \"$basedir/node_modules/@deepseek-ai/dsh/lib/bin.js\" $args\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(drivers._is_npm_shim_script(npm_cmd))
+            self.assertTrue(drivers._is_npm_shim_script(npm_ps1))
+
+            # Auto mode on npm shim (.ps1 or .cmd) must choose cmd.exe /d /c <.cmd>
+            norm_ps1, err1 = drivers.normalize_spawn_argv([str(npm_ps1), "--profile", "acp"])
+            self.assertIsNone(err1)
+            assert norm_ps1 is not None
+            self.assertTrue(norm_ps1[0].lower().endswith("cmd.exe"))
+            self.assertEqual(norm_ps1[1:4], ["/d", "/c", str(npm_cmd)])
+            self.assertEqual(norm_ps1[4:], ["--profile", "acp"])
+
+            # Explicit shell_mode="powershell" still allows .ps1 wrapping
+            norm_pwsh, err2 = drivers.normalize_spawn_argv(
+                [str(npm_cmd), "--profile", "acp"],
+                shell_mode="powershell",
+            )
+            self.assertIsNone(err2)
+            assert norm_pwsh is not None
+            self.assertTrue(norm_pwsh[0].lower().endswith("powershell.exe"))
+            self.assertIn(str(npm_ps1), norm_pwsh)
+
+            # Plain (non-npm) .ps1 + .cmd with prefer_stdio=True or shell_mode="cmd" uses cmd.exe /d /c <.cmd>
+            plain_dir = self.ws / "plain_bin"
+            plain_dir.mkdir(parents=True, exist_ok=True)
+            plain_cmd = plain_dir / "tool.cmd"
+            plain_ps1 = plain_dir / "tool.ps1"
+            plain_cmd.write_text("@echo off\r\n", encoding="utf-8")
+            plain_ps1.write_text("Write-Output 'ok'\n", encoding="utf-8")
+            self.assertFalse(drivers._is_npm_shim_script(plain_cmd))
+            self.assertFalse(drivers._is_npm_shim_script(plain_ps1))
+
+            norm_stdio, err3 = drivers.normalize_spawn_argv(
+                [str(plain_ps1), "--stdio"],
+                prefer_stdio=True,
+            )
+            self.assertIsNone(err3)
+            assert norm_stdio is not None
+            self.assertTrue(norm_stdio[0].lower().endswith("cmd.exe"))
+            self.assertEqual(norm_stdio[1:4], ["/d", "/c", str(plain_cmd)])
+
+            norm_cmd, err4 = drivers.normalize_spawn_argv(
+                [str(plain_ps1), "--flag"],
+                shell_mode="cmd",
+            )
+            self.assertIsNone(err4)
+            assert norm_cmd is not None
+            self.assertTrue(norm_cmd[0].lower().endswith("cmd.exe"))
+            self.assertEqual(norm_cmd[1:4], ["/d", "/c", str(plain_cmd)])
+
+            # probe_all for acp_stdio sets prefer_stdio=True and yields cmd.exe /d /c
+            drivers.atomic_write_json(
+                self.ws / ".harness" / "worker_profile.json",
+                {"acp_stdio": {"enabled": True, "argv": [str(plain_ps1), "--acp"]}},
+            )
+            reg = drivers.DriverRegistry(self.ws)
+            p_acp = reg.probe_all(force_refresh=True)["tracks"]["acp_stdio"]
+            self.assertTrue(p_acp["ready"])
+            self.assertTrue(p_acp["detail"]["normalized_argv"][0].lower().endswith("cmd.exe"))
+
+    def test_acp_thought_chunk_filtered_from_text_and_digest(self) -> None:
+        thought_params = {
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Internal reasoning chain..."},
+            }
+        }
+        msg_params = {
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Visible reply"},
+            }
+        }
+        self.assertEqual(drivers.DriverRegistry._extract_acp_update_text(thought_params), "")
+        self.assertEqual(
+            drivers.DriverRegistry._extract_acp_update_text(thought_params, include_thoughts=True),
+            "Internal reasoning chain...",
+        )
+        self.assertEqual(
+            drivers.DriverRegistry._extract_acp_thought_text(thought_params),
+            "Internal reasoning chain...",
+        )
+        self.assertEqual(drivers.DriverRegistry._extract_acp_thought_text(msg_params), "")
+        self.assertEqual(drivers.DriverRegistry._extract_acp_update_text(msg_params), "Visible reply")
+
+        thought_script = Path(self._tmp.name) / "acp_thought.py"
+        thought_script.write_text(
+            "import json, sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s: continue\n"
+            "    m = json.loads(s)\n"
+            "    meth, rid = m.get('method'), m.get('id')\n"
+            "    if meth == 'initialize': send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}})\n"
+            "    elif meth == 'session/new': send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s_thought'}})\n"
+            "    elif meth == 'session/prompt':\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s_thought','update':{'sessionUpdate':'agent_thought_chunk','content':{'type':'text','text':'SECRET_THOUGHT_NOISE\\n===DIGEST===\\nBAD_THOUGHT_DIGEST\\n===END_DIGEST==='}}}})\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s_thought','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Clean assistant answer.\\n===DIGEST===\\nClean final digest.\\n===END_DIGEST==='}}}})\n"
+            "        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {"acp_stdio": {"enabled": True, "argv": [sys.executable, "-u", str(thought_script)]}},
+        )
+        logs: list[tuple[str, int, str, str]] = []
+        events: list[dict] = []
+        done_ev = threading.Event()
+        reg = drivers.DriverRegistry(
+            self.ws,
+            on_driver_event=lambda e: (events.append(e), done_ev.set()),
+            on_driver_log=lambda t, r, s, ln: logs.append((t, r, s, ln)),
+        )
+        disp = reg.dispatch_task({"tag": "T-THOUGHT-1", "round": 1}, "Check thoughts", driver_name="acp_stdio")
+        self.assertTrue(disp["ok"])
+        self.assertTrue(done_ev.wait(timeout=6.0))
+        self.assertEqual(events[-1]["digest"], "Clean final digest.")
+        self.assertFalse(any("SECRET_THOUGHT_NOISE" in ln for _, _, _, ln in logs))
+        self.assertFalse(any(s == "thought" for _, _, s, _ in logs))
+        raw_log = (self.ws / events[-1]["raw_log_path"]).read_text(encoding="utf-8")
+        self.assertIn("SECRET_THOUGHT_NOISE", raw_log)
+        reg.wait_idle(timeout=3.0)
+
+        # With log_thoughts=True, thought chunks emit on stream='thought' but still stay out of digest
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {"acp_stdio": {"enabled": True, "log_thoughts": True, "argv": [sys.executable, "-u", str(thought_script)]}},
+        )
+        logs2: list[tuple[str, int, str, str]] = []
+        events2: list[dict] = []
+        done_ev2 = threading.Event()
+        reg2 = drivers.DriverRegistry(
+            self.ws,
+            on_driver_event=lambda e: (events2.append(e), done_ev2.set()),
+            on_driver_log=lambda t, r, s, ln: logs2.append((t, r, s, ln)),
+        )
+        disp2 = reg2.dispatch_task({"tag": "T-THOUGHT-2", "round": 1}, "Check thoughts log", driver_name="acp_stdio")
+        self.assertTrue(disp2["ok"])
+        self.assertTrue(done_ev2.wait(timeout=6.0))
+        self.assertEqual(events2[-1]["digest"], "Clean final digest.")
+        self.assertTrue(any(s == "thought" and "SECRET_THOUGHT_NOISE" in ln for _, _, s, ln in logs2))
+        reg2.wait_idle(timeout=3.0)
+
+    def test_deep_probe_default_timeout_60s_and_latency_cache(self) -> None:
+        sig = inspect.signature(drivers.DriverRegistry.deep_probe)
+        self.assertEqual(sig.parameters["timeout_sec"].default, 60.0)
+
+        probe_script = Path(self._tmp.name) / "probe_lat_acp.py"
+        probe_script.write_text(
+            "import json, sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s: continue\n"
+            "    m = json.loads(s)\n"
+            "    meth, rid = m.get('method'), m.get('id')\n"
+            "    if meth == 'initialize': send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}})\n"
+            "    elif meth == 'session/new': send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s_lat'}})\n"
+            "    elif meth == 'session/prompt':\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s_lat','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'OK'}}}})\n"
+            "        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {"acp_stdio": {"enabled": True, "argv": [sys.executable, "-u", str(probe_script)]}},
+        )
+        reg = drivers.DriverRegistry(self.ws)
+        res = reg.deep_probe("acp_stdio")
+        self.assertTrue(res["ok"], msg=str(res))
+        self.assertIn("acp_stdio", reg._probe_latency_ms)
+        roster_acp = next(r for r in reg.get_worker_roster() if r["worker_id"] == "acp_stdio")
+        self.assertEqual(roster_acp["probe_latency_ms"], reg._probe_latency_ms["acp_stdio"])
 
 
 if __name__ == "__main__":

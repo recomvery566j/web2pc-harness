@@ -258,7 +258,7 @@ if __name__ == "__main__":
 - **核心优势**：**零适配代码**！`drivers.py` 已内置完整 ACP 客户端，自动完成 `initialize` → `session/new`（返工自动 `session/load` 续接记忆！）→ `session/prompt`，且遇到 `session/request_permission` 会自动桥接成远端网页审批卡，不会卡死在本地终端！
 
 #### 施工方法
-直接创建/更新 `<workspace>/.harness/worker_profile.json`（以本机 DSH 为例，其他框架替换 `argv` 即可；Windows 下 `.cmd`/`.ps1` 脚本 `drivers.py` 会自动归一化为 `powershell.exe -File` 安全调用）：
+直接创建/更新 `<workspace>/.harness/worker_profile.json`（以本机 DSH 为例，其他框架替换 `argv` 即可；Windows 下 `shell_mode: "auto"` 对 `acp_stdio` 及 npm/Node 全局 shim 会自动走 `cmd.exe /d /c` 启动，保证 JSON-RPC `stdin` 畅通）：
 
 ```json
 {
@@ -266,6 +266,7 @@ if __name__ == "__main__":
   "drivers": {
     "acp_stdio": {
       "enabled": true,
+      "shell_mode": "auto",
       "argv": ["dsh", "--profile", "acp"],
       "idle_timeout_sec": 600,
       "wall_timeout_sec": 1800,
@@ -274,6 +275,11 @@ if __name__ == "__main__":
   }
 }
 ```
+
+#### 宿主侧无人值守免弹窗开关与协议边界
+- **DSH NEXT 必配环境变量**：必须在 `acp_stdio.env` 中注入 `"DSH_PERMISSION_MODE": "danger-full-access"`（否则默认 `workspace-write` 对应 `approval=ask`，worker 写文件会触发 `session/request_permission` 挂起等待人工审批，无人值守时必然阻塞）。
+- **Windows npm shim 与 `shell_mode`**：`acp_stdio` 全部探测/深探活/运行均原生启用 `prefer_stdio=True`，且 `"shell_mode": "auto"` 会自动识别 npm/pnpm/yarn 全局 shim 并使用 `cmd.exe /d /c <.cmd>` 启动，无需硬编码带 Node 版本号的 `.CMD` 绝对路径（也可显式指定 `"shell_mode": "cmd"` 或 `"powershell"`）。
+- **ACP 能力边界提示**：部分 ACP 实现（如 `dsh-acp`）在 `initialize` 时声明 `promptCapabilities.image=false / embeddedContext=false`，派单时请勿在工单内直接附带图片或嵌入上下文。
 
 ---
 
@@ -355,6 +361,7 @@ if __name__ == "__main__":
 
 1. **【防弹窗卡死】确认无本地桌面模态确认框**：
    - 检查你配置的后门在读写工作区文件、运行 `python`/`pytest`/`git diff` 时，**绝不会在无人值守的电脑屏幕上弹出需要鼠标点击的确认框**。
+   - 若宿主为 **DSH NEXT**（插座 B `acp_stdio`），务必核查 `worker_profile.json` 中已注入 `env: {"DSH_PERMISSION_MODE": "danger-full-access"}`（避免默认 `workspace-write` 挂死在 `awaiting_approval`）。
    - 若确实遇到高危决策，必须走 ACP 的 `session/request_permission` 或调用 `worker_ctl.py ask --wait` 把选项推回网页端，让主人在手机会话里拍板！
 2. **【装好从端 Skill】挂入宿主自动触发目录**：
    - 把 `<你的工作区>\Web2Pc-harness\skills\pc-harness-worker\SKILL.md` 复制一份到你当前宿主的 Skills 目录（保持文件夹名 `pc-harness-worker/SKILL.md`），确保后续无论是驻守还是返工都能自动触发加载防呆规范。
@@ -389,6 +396,10 @@ assert rec and probe["tracks"][rec]["ready"] is True, f"自检失败：推荐轨
 print(f"\n✅ 后门自检通过！当前生效挡位: {probe['effective_tier']} | 默认驱动: {rec}")
 '@ | python -
 ```
+
+> **实战防坑提醒**：
+> 1. 写文件验收用例请建在工作区普通子目录（如 `e2e_probe/`），切勿建在默认忽略的 `.harness/` 内（`.harness/` 不参与快照与 Diff 审计，否则会导致 `added_files=[]` 假阴性）。
+> 2. 测试工单验收完成后务必调用 `harness_resolve`（`approve` 或 `abort`）结单，避免 `scope_files=[]` 持续锁住全工作区导致后续派单触发 `scope_conflict`。
 
 ### 给主人的最终交付清单格式
 自检输出 `✅ 后门自检通过！` 后，按以下四行向主人简洁交差：
