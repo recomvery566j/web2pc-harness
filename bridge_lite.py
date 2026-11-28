@@ -69,12 +69,12 @@ class BridgeLiteManager:
         try:
             res = self._get_active_harness()
             if isinstance(res, dict):
-                return {
-                    "tag": str(res.get("tag") or ""),
-                    "round": int(res.get("round") or 1),
-                    "status": str(res.get("status") or ""),
-                    "title": str(res.get("title") or ""),
-                }
+                out = dict(res)
+                out["tag"] = str(res.get("tag") or "")
+                out["round"] = int(res.get("round") or 1)
+                out["status"] = str(res.get("status") or "")
+                out["title"] = str(res.get("title") or "")
+                return out
         except Exception as exc:  # noqa: BLE001
             LOG.warning("active_harness callback failed: %s", exc)
         return None

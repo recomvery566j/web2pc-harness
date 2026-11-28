@@ -6,7 +6,7 @@
   },
   "auth": {
     "enabled": true,
-    "token": "pch_7f9c2d4e8a1b6f30c5e9d2a4b8f1703e",
+    "token": "",
     "health_requires_auth": false
   },
   "oauth": {
@@ -15,10 +15,13 @@
     "authorize_password": "",
     "access_token_ttl_sec": 28800,
     "refresh_token_ttl_sec": 2592000,
+    "startup_tcp_check": false,
     "state_file": ".oauth_state.json"
   },
   "workspace": {
-    "root": "G:\\win10数据\\Desktop\\Gemini\\web-pc-harness",
+    "initialized": false,
+    "default_dir": "",
+    "root": "",
     "ignored_dirs": [],
     "max_backup_bytes": 524288,
     "max_output_chars": 32000
@@ -61,7 +64,7 @@
     }
   },
   "log": {
-    "file": "logs/server.log",
+    "file": "",
     "level": "INFO"
   }
 }

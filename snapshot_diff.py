@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import time
+from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -270,51 +271,340 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+_MAX_CODEPOINT = 0x10FFFF
+
+
+def _normalize_pattern_entry(raw: Any) -> tuple[str, bool, bool] | None:
+    """
+    Normalize a single scope pattern string.
+    Returns (normalized_pattern, is_dir_prefix, is_glob) or None if blank.
+    Root indicators ('.', './', '/') normalize to ('*', False, True).
+    """
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s:
+        return None
+    while "//" in s:
+        s = s.replace("//", "/")
+    if s in (".", "./", "/"):
+        return ("*", False, True)
+    while s.startswith("./") or s.startswith("/"):
+        s = s[2:] if s.startswith("./") else s[1:]
+    if not s or s == ".":
+        return ("*", False, True)
+    is_dir_prefix = s.endswith("/")
+    clean = s.rstrip("/")
+    if not clean or clean == ".":
+        return ("*", False, True)
+    is_glob = any(ch in clean for ch in "*?[")
+    return (clean, is_dir_prefix, is_glob)
+
+
 def _normalize_scope_patterns(scope_files: list[str] | None) -> list[tuple[str, bool, bool]]:
     """Returns list of (normalized_pattern, is_dir_prefix, is_glob)."""
     if not scope_files:
         return []
     out: list[tuple[str, bool, bool]] = []
     for raw in scope_files:
-        s = str(raw or "").strip().replace("\\", "/")
-        while s.startswith("./"):
-            s = s[2:]
-        if not s:
-            continue
-        if s == ".":
-            out.append(("*", False, True))
-            continue
-        is_dir_prefix = s.endswith("/")
-        clean = s.rstrip("/")
-        if not clean:
-            continue
-        is_glob = any(ch in clean for ch in "*?[")
-        out.append((clean, is_dir_prefix, is_glob))
+        entry = _normalize_pattern_entry(raw)
+        if entry is not None:
+            out.append(entry)
     return out
 
 
+def _norm_scope_case(s: str) -> str:
+    return s.lower() if os.name == "nt" else s
+
+
 def _matches_any_scope(rel_posix: str, patterns: list[tuple[str, bool, bool]]) -> bool:
-    pure_rel = PurePosixPath(rel_posix)
+    rel_cmp = _norm_scope_case(rel_posix)
+    pure_rel = PurePosixPath(rel_cmp)
     for pat, is_dir_prefix, is_glob in patterns:
+        pat_cmp = _norm_scope_case(pat)
         if is_glob:
-            if fnmatch.fnmatchcase(rel_posix, pat):
+            if fnmatch.fnmatchcase(rel_cmp, pat_cmp):
                 return True
-            if "/**/" in pat and fnmatch.fnmatchcase(rel_posix, pat.replace("/**/", "/")):
+            if "/**/" in pat_cmp and fnmatch.fnmatchcase(rel_cmp, pat_cmp.replace("/**/", "/")):
                 return True
-            if pat.startswith("**/") and fnmatch.fnmatchcase(rel_posix, pat[3:]):
+            if pat_cmp.startswith("**/") and fnmatch.fnmatchcase(rel_cmp, pat_cmp[3:]):
                 return True
             try:
-                if pure_rel.match(pat):
+                if pure_rel.match(pat_cmp):
                     return True
             except ValueError:
                 pass
         elif is_dir_prefix:
-            if rel_posix == pat or rel_posix.startswith(pat + "/"):
+            if rel_cmp == pat_cmp or rel_cmp.startswith(pat_cmp + "/"):
                 return True
         else:
-            if rel_posix == pat or rel_posix.startswith(pat + "/"):
+            if rel_cmp == pat_cmp or rel_cmp.startswith(pat_cmp + "/"):
                 return True
     return False
+
+
+def _is_unrestricted_pattern(pat: str) -> bool:
+    segs = [seg for seg in pat.split("/") if seg]
+    if not segs or pat in (".", "*", "**"):
+        return True
+    if all(seg == "**" for seg in segs):
+        return True
+    if len(segs) >= 2 and all(seg == "**" for seg in segs[:-1]) and segs[-1] in ("*", "**"):
+        return True
+    return False
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    sorted_ivs = sorted(intervals)
+    merged: list[tuple[int, int]] = [sorted_ivs[0]]
+    for lo, hi in sorted_ivs[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _complement_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged = _merge_intervals(intervals)
+    res: list[tuple[int, int]] = []
+    cur = 1
+    for lo, hi in merged:
+        if cur < lo:
+            res.append((cur, min(lo - 1, _MAX_CODEPOINT)))
+        cur = max(cur, hi + 1)
+    if cur <= _MAX_CODEPOINT:
+        res.append((cur, _MAX_CODEPOINT))
+    return res
+
+
+def _intervals_intersect(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> bool:
+    ia = 0
+    ib = 0
+    while ia < len(a) and ib < len(b):
+        a_lo, a_hi = a[ia]
+        b_lo, b_hi = b[ib]
+        if max(a_lo, b_lo) <= min(a_hi, b_hi):
+            return True
+        if a_hi < b_hi:
+            ia += 1
+        else:
+            ib += 1
+    return False
+
+
+def _expand_case_insensitive_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out = list(intervals)
+    for lo, hi in intervals:
+        # Map any ASCII uppercase letters overlapped by [lo, hi] to lowercase
+        uc_lo = max(lo, ord("A"))
+        uc_hi = min(hi, ord("Z"))
+        if uc_lo <= uc_hi:
+            out.append((uc_lo + 32, uc_hi + 32))
+        lc_lo = max(lo, ord("a"))
+        lc_hi = min(hi, ord("z"))
+        if lc_lo <= lc_hi:
+            out.append((lc_lo - 32, lc_hi - 32))
+    return _merge_intervals(out)
+
+
+def _parse_fnmatch_class(stuff: str, case_insensitive: bool) -> list[tuple[int, int]]:
+    neg = stuff.startswith("!")
+    body = stuff[1:] if neg else stuff
+    ivs: list[tuple[int, int]] = []
+    k = 0
+    n = len(body)
+    while k < n:
+        if k + 2 < n and body[k + 1] == "-":
+            lo = ord(body[k])
+            hi = ord(body[k + 2])
+            if lo <= hi:
+                ivs.append((max(1, lo), hi))
+            k += 3
+        else:
+            cp = ord(body[k])
+            if cp >= 1:
+                ivs.append((cp, cp))
+            k += 1
+    if case_insensitive:
+        ivs = _expand_case_insensitive_intervals(ivs)
+    else:
+        ivs = _merge_intervals(ivs)
+    return _complement_intervals(ivs) if neg else ivs
+
+
+def _tokenize_fnmatch(pat: str, *, case_insensitive: bool) -> list[list[tuple[int, int]] | None]:
+    """
+    Tokenize an fnmatch pattern into a list where None represents '*'
+    and list[tuple[int, int]] represents a single-character interval set.
+    """
+    tokens: list[list[tuple[int, int]] | None] = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if not tokens or tokens[-1] is not None:
+                tokens.append(None)
+            i += 1
+        elif ch == "?":
+            tokens.append([(1, _MAX_CODEPOINT)])
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                cp = ord("[")
+                tokens.append([(cp, cp)])
+                i += 1
+            else:
+                tokens.append(_parse_fnmatch_class(pat[i + 1 : j], case_insensitive))
+                i = j + 1
+        else:
+            if case_insensitive and ("A" <= ch <= "Z" or "a" <= ch <= "z"):
+                lo = ord(ch.lower())
+                hi = ord(ch.upper())
+                tokens.append(_merge_intervals([(lo, lo), (hi, hi)]))
+            else:
+                cp = ord(ch)
+                tokens.append([(cp, cp)])
+            i += 1
+    return tokens
+
+
+def _fnmatch_patterns_intersect(pat_a: str, pat_b: str, *, case_insensitive: bool) -> bool:
+    """Returns True iff there exists any non-empty string matched by both fnmatch patterns."""
+    toks_a = _tokenize_fnmatch(pat_a, case_insensitive=case_insensitive)
+    toks_b = _tokenize_fnmatch(pat_b, case_insensitive=case_insensitive)
+    m = len(toks_a)
+    n = len(toks_b)
+
+    visited: set[tuple[int, int]] = {(0, 0)}
+    queue: deque[tuple[int, int]] = deque([(0, 0)])
+
+    def _enqueue(ni: int, nj: int) -> None:
+        if (ni, nj) not in visited:
+            visited.add((ni, nj))
+            queue.append((ni, nj))
+
+    while queue:
+        i, j = queue.popleft()
+        if i == m and j == n:
+            return True
+        ta = toks_a[i] if i < m else None
+        tb = toks_b[j] if j < n else None
+
+        if i < m and ta is None:
+            _enqueue(i + 1, j)
+            if j < n and tb is not None and len(tb) > 0:
+                _enqueue(i, j + 1)
+
+        if j < n and tb is None:
+            _enqueue(i, j + 1)
+            if i < m and ta is not None and len(ta) > 0:
+                _enqueue(i + 1, j)
+
+        if i < m and j < n and ta is not None and tb is not None:
+            if _intervals_intersect(ta, tb):
+                _enqueue(i + 1, j + 1)
+
+    return False
+
+
+def _expand_scope_variants(pat: str, is_glob: bool) -> list[str]:
+    """Expand a normalized pattern into equivalent fnmatch patterns for intersection."""
+    if not is_glob:
+        return [pat, f"{pat}/*"]
+    variants: list[str] = []
+    seen: set[str] = set()
+    stack = [pat]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        variants.append(cur)
+        if cur.startswith("**/"):
+            stack.append(cur[3:])
+        idx = 0
+        while True:
+            pos = cur.find("/**/", idx)
+            if pos < 0:
+                break
+            collapsed = cur[:pos] + "/" + cur[pos + 4 :]
+            stack.append(collapsed)
+            idx = pos + 1
+    return variants
+
+
+def check_scope_conflicts(
+    scope_a: list[str] | None,
+    scope_b: list[str] | None,
+) -> list[str]:
+    """
+    Checks whether two concurrent tasks' `scope_files` patterns can overlap in the same workspace.
+    Returns list of human-readable conflict descriptions (empty list `[]` means safely disjoint).
+    """
+    pats_a = _normalize_scope_patterns(scope_a)
+    pats_b = _normalize_scope_patterns(scope_b)
+
+    if not pats_a and not pats_b:
+        return ["both scopes are empty/unrestricted"]
+    if not pats_a:
+        b_preview = ", ".join(p for p, _, _ in pats_b)
+        return [f"unrestricted empty scope_a conflicts with scope_b ({b_preview})"]
+    if not pats_b:
+        a_preview = ", ".join(p for p, _, _ in pats_a)
+        return [f"scope_a ({a_preview}) conflicts with unrestricted empty scope_b"]
+
+    case_insensitive = os.name == "nt"
+    conflicts: list[str] = []
+    seen_msgs: set[str] = set()
+
+    def _add_conflict(msg: str) -> None:
+        if msg not in seen_msgs:
+            seen_msgs.add(msg)
+            conflicts.append(msg)
+
+    for pat_a, _, is_glob_a in pats_a:
+        unrest_a = _is_unrestricted_pattern(pat_a)
+        vars_a = _expand_scope_variants(pat_a, is_glob_a) if not unrest_a else []
+        cmp_a = _norm_scope_case(pat_a)
+
+        for pat_b, _, is_glob_b in pats_b:
+            unrest_b = _is_unrestricted_pattern(pat_b)
+            if unrest_a:
+                _add_conflict(f"unrestricted pattern {pat_a!r} conflicts with {pat_b!r}")
+                continue
+            if unrest_b:
+                _add_conflict(f"{pat_a!r} conflicts with unrestricted pattern {pat_b!r}")
+                continue
+
+            cmp_b = _norm_scope_case(pat_b)
+            if cmp_a == cmp_b:
+                _add_conflict(f"exact overlap: {pat_a!r} == {pat_b!r}")
+                continue
+
+            vars_b = _expand_scope_variants(pat_b, is_glob_b)
+            overlaps = False
+            for va in vars_a:
+                for vb in vars_b:
+                    if _fnmatch_patterns_intersect(va, vb, case_insensitive=case_insensitive):
+                        overlaps = True
+                        break
+                if overlaps:
+                    break
+
+            if overlaps:
+                _add_conflict(f"scope overlap: {pat_a!r} <-> {pat_b!r}")
+
+    return conflicts
 
 
 def _normalize_detail_set(detail_files: list[str] | None) -> set[str]:
@@ -543,10 +833,14 @@ def compute_audit_diff(
     detail_files: list[str] | None = None,
     max_inline_chars: int = 12_000,
     max_lines_per_file: int = 120,
+    *,
+    sibling_scopes: list[str] | None = None,
 ) -> dict:
     """
     Compares current workspace files against <workspace>/.harness/snapshots/<tag>_r<round_num>/manifest.json.
     Works with NO .git directory and ignores dirty files that were unmodified since snapshot capture.
+    When `sibling_scopes` is provided and `scope_files` is non-empty, changed files outside `scope_files`
+    that match `sibling_scopes` are recorded in `sibling_scoped_files` and excluded from this task's diff/stats.
     """
     ws_root = Path(workspace).resolve()
     try:
@@ -563,6 +857,7 @@ def compute_audit_diff(
             "deleted_files": [],
             "changed_files": [],
             "out_of_scope_files": [],
+            "sibling_scoped_files": [],
             "diff_text": "",
             "truncated": False,
             "stats": {"added": 0, "modified": 0, "deleted": 0},
@@ -580,6 +875,7 @@ def compute_audit_diff(
             "deleted_files": [],
             "changed_files": [],
             "out_of_scope_files": [],
+            "sibling_scoped_files": [],
             "diff_text": "",
             "truncated": False,
             "stats": {"added": 0, "modified": 0, "deleted": 0},
@@ -603,6 +899,23 @@ def compute_audit_diff(
             or cur_meta["sha256"] != baseline_files[rel]["sha256"]
         )
     )
+    raw_changed_files = sorted(added_files + modified_files + deleted_files)
+
+    scope_patterns = _normalize_scope_patterns(scope_files)
+    sibling_patterns = _normalize_scope_patterns(sibling_scopes)
+    sibling_scoped_files: list[str] = []
+
+    if scope_patterns and sibling_patterns:
+        sibling_scoped_set: set[str] = set()
+        for rel in raw_changed_files:
+            if not _matches_any_scope(rel, scope_patterns) and _matches_any_scope(rel, sibling_patterns):
+                sibling_scoped_set.add(rel)
+        if sibling_scoped_set:
+            sibling_scoped_files = sorted(sibling_scoped_set)
+            added_files = [f for f in added_files if f not in sibling_scoped_set]
+            modified_files = [f for f in modified_files if f not in sibling_scoped_set]
+            deleted_files = [f for f in deleted_files if f not in sibling_scoped_set]
+
     changed_files = sorted(added_files + modified_files + deleted_files)
     stats = {
         "added": len(added_files),
@@ -610,7 +923,6 @@ def compute_audit_diff(
         "deleted": len(deleted_files),
     }
 
-    scope_patterns = _normalize_scope_patterns(scope_files)
     if scope_patterns:
         out_of_scope_files = [rel for rel in changed_files if not _matches_any_scope(rel, scope_patterns)]
     else:
@@ -626,6 +938,7 @@ def compute_audit_diff(
             "deleted_files": deleted_files,
             "changed_files": changed_files,
             "out_of_scope_files": out_of_scope_files,
+            "sibling_scoped_files": sibling_scoped_files,
             "diff_text": "",
             "truncated": False,
             "stats": stats,
@@ -725,6 +1038,7 @@ def compute_audit_diff(
         "deleted_files": deleted_files,
         "changed_files": changed_files,
         "out_of_scope_files": out_of_scope_files,
+        "sibling_scoped_files": sibling_scoped_files,
         "diff_text": diff_text,
         "truncated": truncated,
         "stats": stats,
@@ -746,10 +1060,16 @@ def rollback_to_baseline(
     workspace: Path,
     tag: str,
     round_num: int = 1,
+    *,
+    only_files: list[str] | None = None,
+    exclude_scopes: list[str] | None = None,
 ) -> dict:
     """
     Deletes files added since snapshot <tag>_r<round_num>, and restores modified/deleted files
     that have a backup in the snapshot. Never touches files unchanged since baseline.
+    If `only_files` is given, only operates on paths matching `only_files`.
+    If `exclude_scopes` is given, never deletes or overwrites paths matching `exclude_scopes`,
+    recording them in `skipped_sibling_files`.
     """
     ws_root = Path(workspace).resolve()
     try:
@@ -762,6 +1082,7 @@ def rollback_to_baseline(
             "restored_files": [],
             "removed_added_files": [],
             "skipped_unbacked_files": [],
+            "skipped_sibling_files": [],
         }
 
     manifest_path = snap_dir / "manifest.json"
@@ -772,21 +1093,31 @@ def rollback_to_baseline(
             "restored_files": [],
             "removed_added_files": [],
             "skipped_unbacked_files": [],
+            "skipped_sibling_files": [],
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     baseline_files: dict[str, dict[str, Any]] = manifest.get("files") or {}
     extra_patterns = _normalize_extra_ignore_dirs(manifest.get("extra_ignore_dirs"))
 
+    only_patterns = _normalize_scope_patterns(only_files)
+    exclude_patterns = _normalize_scope_patterns(exclude_scopes)
+
     current_files, _ = _scan_workspace(ws_root, extra_patterns, capture_bytes_limit=-1)
 
     removed_added_files: list[str] = []
     restored_files: list[str] = []
     skipped_unbacked_files: list[str] = []
+    skipped_sibling_files: list[str] = []
 
     # 1. Remove files added after snapshot capture (and prune newly emptied parent dirs)
     for rel in sorted(current_files):
         if rel in baseline_files:
+            continue
+        if only_patterns and not _matches_any_scope(rel, only_patterns):
+            continue
+        if exclude_patterns and _matches_any_scope(rel, exclude_patterns):
+            skipped_sibling_files.append(rel)
             continue
         target = (ws_root / Path(rel)).resolve(strict=False)
         if not _is_strictly_under_dir(target, ws_root):
@@ -810,6 +1141,11 @@ def rollback_to_baseline(
         ):
             # Unchanged since snapshot capture (including pre-existing dirty files): leave untouched
             continue
+        if only_patterns and not _matches_any_scope(rel, only_patterns):
+            continue
+        if exclude_patterns and _matches_any_scope(rel, exclude_patterns):
+            skipped_sibling_files.append(rel)
+            continue
 
         raw_backup = _load_backup_bytes(snap_dir, base_meta)
         if raw_backup is None:
@@ -832,4 +1168,5 @@ def rollback_to_baseline(
         "restored_files": sorted(restored_files),
         "removed_added_files": sorted(removed_added_files),
         "skipped_unbacked_files": sorted(skipped_unbacked_files),
+        "skipped_sibling_files": sorted(skipped_sibling_files),
     }

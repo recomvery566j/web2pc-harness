@@ -34,7 +34,7 @@ description: >
 执行以下命令，确认本地主从服务（`:15673`）在线（脚本会自动读取同目录 `config.json` 里的地址和密钥）：
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" status
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" status
 ```
 
 - `"ok": true`：记下返回的 `"workspace"` 目录路径，后续改代码、跑测试都在该目录下进行。
@@ -47,7 +47,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 在终端运行 `wait` 阻塞等单（每秒自动发心跳，不耗 Token）：
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" wait --timeout 180
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" wait --timeout 180
 ```
 
 - **领到单了（退出码 `0`）**：记下 `tag`、`round`、`prompt_file`、`allowed_paths`、`verify_cmd`，进入 **第 3 步**。
@@ -61,7 +61,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 2. 如果是返工单（`round > 1`），优先看里面的**打回原因**，针对性修复。
 3. 严格在 `allowed_paths` 范围内修改代码；若单步耗时超 2 分钟，中途跑一次心跳：
    ```powershell
-   python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" heartbeat --tag <填工单tag> --note "正在编译测试"
+   python "<你的工作区>\Web2Pc-harness\worker_ctl.py" heartbeat --tag <填工单tag> --note "正在编译测试"
    ```
 
 ---
@@ -69,7 +69,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 ## 第 4 步：（可选）遇到卡点向主控/用户提问
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" ask --tag <填工单tag> --prompt "一句话写清问题" --options "选项A,选项B" --wait --timeout 300
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" ask --tag <填工单tag> --prompt "一句话写清问题" --options "选项A,选项B" --wait --timeout 300
 ```
 
 ---
@@ -85,7 +85,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 1. 将 800 字以内的简明汇报写入 `<workspace>/.harness/runs/<tag>/my_digest_r<round>.md`（包含：改了哪些文件、自检命令与退出码、有无遗留风险）。
 2. 提交汇报：
    ```powershell
-   python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" report --tag <填工单tag> --status done --verify-exit-code 0 --verify-summary "测试全部通过" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
+   python "<你的工作区>\Web2Pc-harness\worker_ctl.py" report --tag <填工单tag> --status done --verify-exit-code 0 --verify-summary "测试全部通过" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
    ```
    （若失败无法自行修复，将 `--status` 改为 `failed` 并填入非 0 退出码如实上报。）
 3. 若处于持续驻守模式，提交成功后回到 **第 2 步** 继续 `wait` 接下一单。

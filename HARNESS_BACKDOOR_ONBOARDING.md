@@ -5,9 +5,9 @@
 >
 > **人类使用方法**：打开你常用的那个本地 Harness，把下面这段话直接发给里面的 Agent：
 > ```text
-> 请完整阅读 G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\HARNESS_BACKDOOR_ONBOARDING.md，
+> 请完整阅读 <你的工作区>\Web2Pc-harness\HARNESS_BACKDOOR_ONBOARDING.md，
 > 先对你当前所在的本地 Harness 宿主环境做一次自我侦察，选择最稳妥的无人值守后门等级，
-> 动手把你自己对接进 :15673 的 pc-harness-mcp（写入 worker_profile.json、装好配套脚本与 Skill），
+> 动手把你自己对接进 :15673 的 Web2Pc-harness（写入 worker_profile.json、装好配套脚本与 Skill），
 > 并跑通文档第 4 阶段的真火闭环自检后再向我汇报！
 > ```
 
@@ -19,8 +19,8 @@
 
 ```text
 [家里电脑常开三件套]
-  ① 本地浏览器（开着目标 Gemini 会话窗口 + 挂着 pc-mcp-dual-bridge 油猴切在「🎯 主从」槽位）
-  ② 本地 pc-harness-mcp 服务（监听 :15673，经反代/隧道连接 Google Gemini Web）
+  ① 本地浏览器（开着目标 Gemini 会话窗口 + 挂着 Gemini Local MCP Bridge 油猴切在「🎯 主从」槽位）
+  ② 本地 Web2Pc-harness 服务（监听 :15673，经反代/隧道连接 Google Gemini Web）
   ③ 你所在的本地 Harness（已按本文档开通后门并消除本地人工弹窗）
 
 [主人在外面的操作流]
@@ -60,7 +60,7 @@
 ```powershell
 @'
 import json, os, shutil, pathlib
-mcp_root = pathlib.Path(r"G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp")
+mcp_root = pathlib.Path(r"<你的工作区>\Web2Pc-harness")
 cfg = json.loads((mcp_root / "config.json").read_text(encoding="utf-8"))
 candidates = ["dsh", "acpx", "agy", "agy_acp_server", "claude", "claude-agent-acp", "codex", "codex-acp", "opencode", "gemini", "node", "python"]
 found_bins = {c: shutil.which(c) for c in candidates if shutil.which(c)}
@@ -73,8 +73,8 @@ known_dirs = [p for p in [
     home / ".config" / "opencode",
 ] if p.exists()]
 print(json.dumps({
-    "workspace": cfg.get("workspace", {}).get("root"),
-    "harness_port": cfg.get("server", {}).get("port"),
+    "workspace": cfg.get("workspace", {}).get("default_dir") or cfg.get("workspace", {}).get("root"),
+    "harness_port": cfg.get("listen", {}).get("port", 15673),
     "found_binaries": found_bins,
     "existing_host_dirs": [str(p) for p in known_dirs],
     "dsh_bridge_discovery_exists": (home / ".dsh" / "mcp-bridge.json").exists(),
@@ -87,7 +87,7 @@ print(json.dumps({
 
 ## 第二阶段：对号入座 —— 选择并施工你的「后门插座」
 
-`pc-harness-mcp/drivers.py` 已经在 `:15673` 侧内置了 **4 个免改源码的标准插座**，所有配置统一存放在 `<workspace>/.harness/worker_profile.json`（工作区路径由 `pc-harness-mcp/config.json` 的 `workspace.root` 指定，当前默认为 `G:\win10数据\Desktop\Gemini`）。
+`Web2Pc-harness/drivers.py` 已经在 `:15673` 侧内置了 **4 个免改源码的标准插座**，所有配置统一存放在 `<workspace>/.harness/worker_profile.json`（工作区路径由 `Web2Pc-harness/config.json` 的 `workspace.default_dir` 指定）。
 
 请按 **插座 A → 插座 B → 插座 C → 插座 D** 的优先级，选择你宿主能支持的最优一档施工！
 
@@ -170,7 +170,7 @@ import json, os, secrets, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-DISCOVERY_PATH = Path(r"G:\win10数据\Desktop\Gemini\.harness\runtime\host-bridge.json")
+DISCOVERY_PATH = Path(r"<你的工作区>\.harness\runtime\host-bridge.json")
 PORT = 15688
 TOKEN = secrets.token_hex(16)
 
@@ -242,7 +242,7 @@ if __name__ == "__main__":
   "drivers": {
     "host_bridge": {
       "enabled": true,
-      "discovery_path": "G:/win10数据/Desktop/Gemini/.harness/runtime/host-bridge.json",
+      "discovery_path": "<你的工作区>/.harness/runtime/host-bridge.json",
       "create_session_tool": "host_create_session",
       "send_tool": "host_send_message"
     }
@@ -295,7 +295,7 @@ if __name__ == "__main__":
       "enabled": true,
       "argv": [
         "python",
-        "G:/win10数据/Desktop/Gemini/.harness/adapters/cli_wrapper.py",
+        "<你的工作区>/.harness/adapters/cli_wrapper.py",
         "--prompt-file",
         "{prompt_file}",
         "--tag",
@@ -315,7 +315,37 @@ if __name__ == "__main__":
 - **适用对象**：彻底封闭的纯桌面 GUI 聊天软件（既无内部 API、无 ACP、也无外部 CLI），但允许 Agent 在当前窗口执行本地命令或启动后台任务。
 - **施工方法**：
   1. 将 `skills/pc-harness-worker/SKILL.md` 复制安装到你宿主的 `skills/` 目录；
-  2. 在宿主窗口启动驻守循环（按 `SKILL.md` 执行 `worker_ctl.py wait --timeout 180` → 领单干活 → `worker_ctl.py report` → 继续 `wait`）。只要窗口不关，主人在外面同样能随时通过网页派单唤醒你！
+  2. 在宿主窗口启动驻守循环（按 `SKILL.md` 执行 `worker_ctl.py wait --timeout 180` → 领单干活 → `worker_ctl.py report` → 继续 `wait`）。只要窗口不关，主人在外面同样能随时通过网页派单唤醒你（多开窗口各自传入不同 `--worker-id` 即可自动扩容并行消费槽位）！
+
+---
+
+### 进阶选配：v2.0 多从端并行花名册（`workers` Roster）
+
+如果本机同时装了多个 Harness（或希望为不同轨道定制独立并发上限 `concurrency`），可在 `<workspace>/.harness/worker_profile.json` 中额外声明 `workers` 数组供网页主控在 `harness_dispatch` / `harness_dispatch_batch` 中按 `worker_id` 点名并行派发：
+
+```json
+{
+  "preferred_driver": "acp_stdio",
+  "drivers": {
+    "acp_stdio": {
+      "enabled": true,
+      "concurrency": 3,
+      "argv": ["dsh", "--profile", "acp"]
+    }
+  },
+  "workers": [
+    {
+      "worker_id": "dsh-fast",
+      "name": "DSH ACP 并行池",
+      "driver": "acp_stdio",
+      "argv": ["dsh", "--profile", "acp"],
+      "concurrency": 3,
+      "capabilities": ["code", "test"]
+    }
+  ]
+}
+```
+> **安全边界**：`pc-harness-mcp` 仅被动只读展示从端当前汇报的 `model_id` 与挡位，**绝不会**发送 `session/set_config_option` 篡改你在本地配置好的模型或计费档位；当网页主控怀疑本地 API 欠费或 429 限流时，可按需调用 `harness_bootstrap(deep_probe=true)` 做一次性只读真探活诊断。
 
 ---
 
@@ -327,7 +357,7 @@ if __name__ == "__main__":
    - 检查你配置的后门在读写工作区文件、运行 `python`/`pytest`/`git diff` 时，**绝不会在无人值守的电脑屏幕上弹出需要鼠标点击的确认框**。
    - 若确实遇到高危决策，必须走 ACP 的 `session/request_permission` 或调用 `worker_ctl.py ask --wait` 把选项推回网页端，让主人在手机会话里拍板！
 2. **【装好从端 Skill】挂入宿主自动触发目录**：
-   - 把 `G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\skills\pc-harness-worker\SKILL.md` 复制一份到你当前宿主的 Skills 目录（保持文件夹名 `pc-harness-worker/SKILL.md`），确保后续无论是驻守还是返工都能自动触发加载防呆规范。
+   - 把 `<你的工作区>\Web2Pc-harness\skills\pc-harness-worker\SKILL.md` 复制一份到你当前宿主的 Skills 目录（保持文件夹名 `pc-harness-worker/SKILL.md`），确保后续无论是驻守还是返工都能自动触发加载防呆规范。
 3. **【防递归死循环】检查工具隔离**：
    - 确认你作为本地从端，**没有**把 `:15673` 的主控派单工具（`harness_dispatch`）挂给自己并误调（`drivers.py` 已默认隔离，但你自建 `host_bridge` 时也请勿在从端会话里递归调用 `harness_dispatch`）。
 4. **【提醒主人出门前保持三件套在线与防睡眠】**：
@@ -343,12 +373,13 @@ if __name__ == "__main__":
 ```powershell
 @'
 import json, sys
-sys.path.insert(0, r"G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp")
+sys.path.insert(0, r"<你的工作区>\Web2Pc-harness")
 from drivers import DriverRegistry
 
-cfg_path = r"G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\config.json"
+cfg_path = r"<你的工作区>\Web2Pc-harness\config.json"
 cfg = json.loads(open(cfg_path, encoding="utf-8").read())
-reg = DriverRegistry(cfg["workspace"]["root"], cfg)
+ws_root = cfg["workspace"].get("default_dir") or cfg["workspace"].get("root") or "."
+reg = DriverRegistry(ws_root, cfg)
 probe = reg.probe_all(force_refresh=True)
 print(json.dumps(probe, ensure_ascii=False, indent=2))
 

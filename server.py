@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
-"""pc-harness-mcp —— Web + 本地主从工作流独立编排 MCP 服务端（默认监听 0.0.0.0:15673）。
+"""Web2Pc-Harness (Gemini Harness Orchestrator) —— Web + 本地主从工作流独立编排 MCP 服务端（默认监听 0.0.0.0:15673）。
 
-装配全部 HTTP / OAuth 2.0 / MCP Streamable HTTP & SSE / 油猴双槽位桥 / 本地 Worker 路由，
-严格执行双层鉴权隔离（/mcp 与 /sse 允许本地 auth.token 或 OAuth Bearer；/bridge/* 与 /worker/*
-仅允许本机 auth.token）。
+与单兵工作台底座 Gemini-Windows-Mcp (:15672) 物理分立、职责不同、不做融合；
+双方前端统一由同一份油猴脚本 Gemini Local MCP Bridge 按槽位切换对接。
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import concurrent.futures
 import html
+import ipaddress
 import json
 import logging
+import os
 import queue
+import secrets
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,12 +47,30 @@ from protocol_oauth import (  # noqa: E402
     verify_mcp_request,
 )
 
-SERVER_NAME = "pc-harness-mcp"
-SERVER_VERSION = "1.0.0"
+IS_WINDOWS = os.name == "nt"
+MCP_RUNTIME_SUBDIR = "Web2Pc-harness"
+SERVER_NAME = "Web2Pc-harness"
+SERVER_DISPLAY_NAME = "Web2Pc-Harness (Gemini Harness Orchestrator)"
+SERVER_VERSION = "2.0.0"
+SOLO_REPO_URL = "https://github.com/recomvery566j/Gemini-Windows-Mcp"
+HARNESS_REPO_URL = "https://github.com/recomvery566j/web2pc-harness"
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
 
 LOG = logging.getLogger(SERVER_NAME)
+
+
+def _default_clean_workspace_dir(src_dir: Path | None = None) -> Path:
+    """若脚本已位于 Web2Pc-harness 子目录，默认回退到外层干净工作区目录；否则留在当前目录。"""
+    base = (src_dir or HERE).resolve(strict=False)
+    if base.name.lower() == MCP_RUNTIME_SUBDIR.lower():
+        return base.parent.resolve(strict=False)
+    return base
+
+
+class WorkspaceSelectionCancelled(RuntimeError):
+    """首次运行用户取消选择工作区且拒绝隐式回退时抛出。"""
+
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen": {
@@ -63,10 +89,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "authorize_password": "",
         "access_token_ttl_sec": 28800,
         "refresh_token_ttl_sec": 2592000,
+        "startup_tcp_check": False,
         "state_file": ".oauth_state.json",
     },
     "workspace": {
-        "root": str(HERE.parent),
+        "initialized": False,
+        "default_dir": "",
+        "root": "",
         "ignored_dirs": [],
         "max_backup_bytes": 524288,
         "max_output_chars": 32000,
@@ -88,10 +117,512 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wall_timeout_sec": 3600,
     },
     "log": {
-        "file": "logs/server.log",
+        "file": "",
         "level": "INFO",
     },
 }
+
+
+# ---------------------------------------------------------------------------
+# First-Run Workspace Bootstrap, Local Token Wizard & Public Dual-Stack Probe
+# ---------------------------------------------------------------------------
+
+def mask_token(token: str) -> str:
+    tok = str(token or "").strip()
+    if not tok:
+        return ""
+    if len(tok) <= 10:
+        return "*" * len(tok)
+    return f"{tok[:8]}...{tok[-4:]}"
+
+
+def is_local_token_configured(cfg: dict[str, Any]) -> bool:
+    auth_cfg = cfg.get("auth") or {}
+    if not auth_cfg.get("enabled", True):
+        return True
+    tok = str(auth_cfg.get("token") or "").strip()
+    return bool(tok) and not is_placeholder_token(tok)
+
+
+def get_windows_desktop() -> Path:
+    """获取当前用户真实的 Windows 桌面路径（兼容桌面重定向）。"""
+    if IS_WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                raw, _ = winreg.QueryValueEx(key, "Desktop")
+                expanded = os.path.expandvars(str(raw or "").strip())
+                if expanded:
+                    return Path(expanded)
+        except OSError:
+            pass
+    return Path.home() / "Desktop"
+
+
+def _pick_folder_winforms(prompt_title: str, initial_dir: Path) -> Path | None:
+    """弹出置顶 Windows 文件夹选择框；取消或失败返回 None。"""
+    if not IS_WINDOWS:
+        return None
+    title_b64 = base64.b64encode(prompt_title.encode("utf-8")).decode("ascii")
+    init_b64 = base64.b64encode(str(initial_dir).encode("utf-8")).decode("ascii")
+    ps_script = f"""
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$title = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{title_b64}"))
+$initDir = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{init_b64}"))
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = 'CenterScreen'
+$owner.Width = 1
+$owner.Height = 1
+$owner.ShowInTaskbar = $false
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = $title
+$dlg.UseDescriptionForTitle = $true
+if (Test-Path -LiteralPath $initDir) {{ $dlg.SelectedPath = $initDir }}
+$res = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {{
+    Write-Output $dlg.SelectedPath
+}}
+"""
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        chosen = (proc.stdout or "").strip().splitlines()
+        if proc.returncode == 0 and chosen and chosen[-1].strip():
+            return Path(chosen[-1].strip())
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("folder picker failed: %s", exc)
+    return None
+
+
+def _sync_config_file(path: Path, updater: Any) -> dict[str, Any]:
+    if path.is_file():
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            disk = json.load(fh)
+    else:
+        disk = deep_merge(DEFAULT_CONFIG, {})
+    updater(disk)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cfg = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex[:8]}")
+    tmp_cfg.write_text(json.dumps(disk, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_cfg.replace(path)
+    return disk
+
+
+def _resolve_mcp_runtime_dir(ws_dir: Path) -> Path:
+    """工作区根目录保持洁净，所有 MCP 源码/配置统一放在 Web2Pc-harness 子目录下。"""
+    resolved = ws_dir.resolve(strict=False)
+    if resolved.name.lower() == MCP_RUNTIME_SUBDIR.lower():
+        return resolved
+    return resolved / MCP_RUNTIME_SUBDIR
+
+
+def _resolve_synced_config_paths(config_path: Path, ws_dir_str: str) -> list[Path]:
+    if not ws_dir_str:
+        return []
+    ws_path = Path(ws_dir_str)
+    src_res = config_path.resolve(strict=False)
+    out: list[Path] = []
+    for cand in (_resolve_mcp_runtime_dir(ws_path) / "config.json", ws_path / "config.json"):
+        if cand.is_file() and cand.resolve(strict=False) != src_res and cand not in out:
+            out.append(cand)
+    return out
+
+
+def copy_all_assets_to_workspace(src_root: Path, dst_ws: Path) -> list[str]:
+    """首次执行时将服务端全部源码、配置、文档、技能与测试一次性复制到独立 Web2Pc-harness 子目录内。"""
+    src_resolved = src_root.resolve(strict=False)
+    dst_resolved = dst_ws.resolve(strict=False)
+    dst_resolved.mkdir(parents=True, exist_ok=True)
+    (dst_resolved / "logs").mkdir(exist_ok=True)
+
+    if src_resolved == dst_resolved:
+        return []
+
+    skip_dirs = frozenset({
+        "__pycache__", ".pytest_cache", ".mypy_cache",
+        ".harness", ".tmp_outputs", ".git", "logs", "tmp",
+    })
+    skip_files = frozenset({".oauth_state.json", "oauth_state.json"})
+    copied: list[str] = []
+    for root, dirnames, filenames in os.walk(src_resolved):
+        root_path = Path(root)
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in skip_dirs and (root_path / d).resolve(strict=False) != dst_resolved
+        ]
+        rel_dir = root_path.relative_to(src_resolved)
+        target_dir = dst_resolved / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            if fname in skip_files or fname.endswith((".pyc", ".pyo", ".tmp", ".bak", ".log", ".db", ".db-wal", ".db-shm")):
+                continue
+            src_file = root_path / fname
+            dst_file = target_dir / fname
+            shutil.copy2(src_file, dst_file)
+            rel_file = fname if str(rel_dir) == "." else str(rel_dir / fname)
+            copied.append(rel_file)
+    return copied
+
+
+def ensure_first_run_workspace(
+    config_path: Path,
+    requested_workspace: str | None = None,
+    interactive: bool = True,
+    use_gui: bool = True,
+    allow_gui: bool | None = None,
+    use_desktop_workspace: bool = False,
+    desktop_dir: Path | None = None,
+    source_root: Path | None = None,
+) -> dict[str, Any]:
+    """首次运行选择工作区：取消即中止；若已处于 Web2Pc-harness 子目录则自动回退到外层干净工作区。"""
+    disk: dict[str, Any] = {}
+    if config_path.is_file():
+        with open(config_path, "r", encoding="utf-8-sig") as fh:
+            disk = json.load(fh)
+
+    src_root = (source_root or HERE).resolve(strict=False)
+    in_runtime_subdir = src_root.name.lower() == MCP_RUNTIME_SUBDIR.lower()
+
+    ws_sec = disk.get("workspace") or {}
+    existing_dir = str(ws_sec.get("default_dir") or ws_sec.get("root") or "").strip()
+    already_init = bool(ws_sec.get("initialized", False))
+    if (already_init or existing_dir) and not requested_workspace and not use_desktop_workspace:
+        fallback_ws = str(_default_clean_workspace_dir(src_root))
+        return {
+            "initialized_now": False,
+            "workspace_dir": existing_dir or fallback_ws,
+            "copied_files": [],
+        }
+
+    desktop_base = desktop_dir or get_windows_desktop()
+    default_desktop_ws = desktop_base / f"{MCP_RUNTIME_SUBDIR}-workspace"
+    gui_allowed = (
+        (bool(interactive) and bool(use_gui) and IS_WINDOWS)
+        if allow_gui is None
+        else (bool(allow_gui) and bool(use_gui) and IS_WINDOWS)
+    )
+
+    chosen: Path | None = None
+    source_mode = "outer_clean_dir"
+    if requested_workspace and requested_workspace.strip():
+        chosen = Path(os.path.expanduser(os.path.expandvars(requested_workspace.strip())))
+        source_mode = "cli_argument"
+    elif use_desktop_workspace:
+        chosen = default_desktop_ws
+        source_mode = "desktop_flag"
+    else:
+        gui_tried = False
+        if gui_allowed:
+            gui_tried = True
+            picker_title = (
+                f"{MCP_RUNTIME_SUBDIR} 首次运行：请选择工作区目录（取消则留在当前外层目录）"
+                if in_runtime_subdir
+                else f"{MCP_RUNTIME_SUBDIR} 首次运行：请选择工作区目录（点取消将中止初始化，不会自动建桌面目录）"
+            )
+            chosen = _pick_folder_winforms(picker_title, desktop_base)
+            if chosen is not None:
+                source_mode = "gui_picker"
+        if chosen is None and interactive and not gui_tried:
+            prompt_msg = (
+                f"[{MCP_RUNTIME_SUBDIR} 首次运行] 请输入工作区路径（直接回车将留在当前外层干净目录 {src_root.parent}）："
+                if in_runtime_subdir
+                else f"[{MCP_RUNTIME_SUBDIR} 首次运行] 请输入工作区路径（例 D:\\MyWorkspace；直接回车将取消初始化）："
+            )
+            try:
+                raw_in = input(prompt_msg).strip()
+            except (EOFError, KeyboardInterrupt):
+                raw_in = ""
+            if raw_in:
+                chosen = Path(os.path.expanduser(os.path.expandvars(raw_in)))
+                source_mode = "console_input"
+
+    if chosen is None:
+        if in_runtime_subdir:
+            chosen = src_root.parent
+            source_mode = "outer_clean_dir"
+        else:
+            raise WorkspaceSelectionCancelled(
+                "未选择工作区（已取消），未创建桌面默认目录或复制任何文件。"
+                "请重新运行并选择文件夹，或显式传 --workspace \"<路径>\" / --use-desktop-workspace。"
+            )
+
+    ws_dir = chosen.resolve(strict=False)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    mcp_dir = _resolve_mcp_runtime_dir(ws_dir)
+    mcp_dir.mkdir(parents=True, exist_ok=True)
+    copied = copy_all_assets_to_workspace(src_root, mcp_dir)
+
+    def apply_ws(cfg_obj: dict[str, Any]) -> None:
+        w = cfg_obj.setdefault("workspace", {})
+        w["initialized"] = True
+        w["default_dir"] = str(ws_dir)
+        w["root"] = str(ws_dir)
+        cfg_obj.setdefault("log", {})["file"] = ""
+
+    updated_disk = _sync_config_file(config_path, apply_ws)
+    ws_cfg_path = mcp_dir / "config.json"
+    if ws_cfg_path.resolve(strict=False) != config_path.resolve(strict=False):
+        def copy_with_auth(cfg_obj: dict[str, Any]) -> None:
+            apply_ws(cfg_obj)
+            tok_val = str((updated_disk.get("auth") or {}).get("token") or "").strip()
+            if tok_val and not is_placeholder_token(tok_val):
+                cfg_obj.setdefault("auth", {})["token"] = tok_val
+                cfg_obj["auth"]["enabled"] = bool(updated_disk["auth"].get("enabled", True))
+        _sync_config_file(ws_cfg_path, copy_with_auth)
+
+    return {
+        "initialized_now": True,
+        "mode": source_mode,
+        "workspace_dir": str(ws_dir),
+        "mcp_dir": str(mcp_dir),
+        "copied_count": len(copied),
+        "copied_files": copied,
+    }
+
+
+def issue_local_token(config_path: Path, rotate: bool = False) -> dict[str, Any]:
+    """在连接 Google 服务前，于本机派发并持久化鉴权 token（pch_...）。"""
+    disk: dict[str, Any] = {}
+    if config_path.is_file():
+        with open(config_path, "r", encoding="utf-8-sig") as fh:
+            disk = json.load(fh)
+
+    auth_sec = disk.get("auth") or {}
+    existing = str(auth_sec.get("token") or "").strip()
+    if existing and not is_placeholder_token(existing) and not rotate:
+        return {
+            "issued": False,
+            "already_configured": True,
+            "masked_token": mask_token(existing),
+            "config_path": str(config_path),
+        }
+
+    new_token = "pch_" + secrets.token_urlsafe(24)
+
+    def set_tok(cfg_obj: dict[str, Any]) -> None:
+        a = cfg_obj.setdefault("auth", {})
+        a["enabled"] = True
+        a["token"] = new_token
+
+    updated = _sync_config_file(config_path, set_tok)
+    ws_sec = updated.get("workspace") or {}
+    ws_dir_str = str(ws_sec.get("default_dir") or ws_sec.get("root") or "").strip()
+    for ws_cfg_path in _resolve_synced_config_paths(config_path, ws_dir_str):
+        _sync_config_file(ws_cfg_path, set_tok)
+
+    if rotate:
+        oauth_candidates = [config_path.parent / ".oauth_state.json", config_path.parent / "logs" / "oauth_state.json"]
+        if ws_dir_str:
+            rt_dir = _resolve_mcp_runtime_dir(Path(ws_dir_str))
+            oauth_candidates.extend([rt_dir / ".oauth_state.json", rt_dir / "logs" / "oauth_state.json"])
+        for oauth_state in oauth_candidates:
+            if oauth_state.is_file():
+                try:
+                    state = json.loads(oauth_state.read_text(encoding="utf-8"))
+                    state["tokens"] = {}
+                    state["refresh_tokens"] = {}
+                    tmp_state = oauth_state.with_suffix(".tmp")
+                    tmp_state.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp_state.replace(oauth_state)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("failed clearing old oauth state during rotation: %s", exc)
+
+    return {
+        "issued": True,
+        "rotated": bool(existing and not is_placeholder_token(existing)),
+        "token": new_token,
+        "masked_token": mask_token(new_token),
+        "config_path": str(config_path),
+    }
+
+
+def _is_private_or_loopback_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return True
+    if h in ("localhost", "ip6-localhost") or h.endswith((".local", ".lan", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+    except ValueError:
+        return False
+
+
+def _probe_edis_family(host: str, port: int, family: str, timeout_sec: float = 8.0) -> dict[str, Any]:
+    payload = json.dumps({"target": host, "port": int(port), "family": family}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://at.edisglobal.com/api/v1/port",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        st = str(data.get("status") or "").lower()
+        if st == "open":
+            return {
+                "state": "open",
+                "provider": "edisglobal",
+                "family": family,
+                "resolved": data.get("resolved"),
+                "connect_ms": data.get("connectTimeMs"),
+                "source": data.get("source"),
+            }
+        if st in ("closed", "timeout", "filtered", "unreachable"):
+            return {
+                "state": "timeout" if st == "timeout" else "closed",
+                "provider": "edisglobal",
+                "family": family,
+                "resolved": data.get("resolved"),
+                "detail": st,
+                "source": data.get("source"),
+            }
+        return {"state": "api_error", "provider": "edisglobal", "family": family, "detail": st or "unknown"}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        if exc.code == 400 and ("family_unavailable" in body or "resolve" in body.lower() or "nxdomain" in body.lower()):
+            return {"state": "dns_missing", "provider": "edisglobal", "family": family, "detail": body.strip()}
+        return {"state": "api_error", "provider": "edisglobal", "family": family, "detail": f"HTTP {exc.code}: {body[:120]}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "api_error", "provider": "edisglobal", "family": family, "detail": str(exc)}
+
+
+def _probe_globalping_family(host: str, port: int, scheme: str, family: str, timeout_sec: float = 12.0) -> dict[str, Any]:
+    ip_ver = 6 if family == "6" else 4
+    proto = "HTTPS" if (scheme or "").lower() == "https" else "HTTP"
+    payload = json.dumps({
+        "type": "http",
+        "target": host,
+        "locations": [{"continent": "NA", "limit": 1}, {"continent": "EU", "limit": 1}, {"continent": "AS", "limit": 1}],
+        "measurementOptions": {
+            "protocol": proto,
+            "port": int(port),
+            "request": {"path": "/health", "method": "GET"},
+            "ipVersion": ip_ver,
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.globalping.io/v1/measurements",
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=min(8.0, timeout_sec)) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+        mid = meta.get("id")
+        if not mid:
+            return {"state": "api_error", "provider": "globalping", "family": family, "detail": "no measurement id"}
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "api_error", "provider": "globalping", "family": family, "detail": str(exc)}
+
+    deadline = time.monotonic() + max(4.0, timeout_sec)
+    last_res = None
+    while time.monotonic() < deadline:
+        time.sleep(0.9)
+        try:
+            r2 = urllib.request.Request(
+                f"https://api.globalping.io/v1/measurements/{mid}",
+                headers={"User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}"},
+            )
+            with urllib.request.urlopen(r2, timeout=6.0) as resp2:
+                last_res = json.loads(resp2.read().decode("utf-8"))
+            if last_res.get("status") != "in-progress":
+                break
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "api_error", "provider": "globalping", "family": family, "detail": str(exc)}
+
+    results = (last_res or {}).get("results") or []
+    if not results:
+        return {"state": "api_error", "provider": "globalping", "family": family, "detail": "empty results"}
+
+    states: list[str] = []
+    details: list[str] = []
+    for item in results:
+        res_obj = item.get("result") or {}
+        code = res_obj.get("statusCode")
+        raw = str(res_obj.get("rawOutput") or "")
+        if isinstance(code, int) and code > 0:
+            return {"state": "open", "provider": "globalping", "family": family, "detail": f"HTTP {code}"}
+        upper = raw.upper()
+        if any(tok in upper for tok in ("SELF_SIGNED", "UNABLE_TO_VERIFY", "CERT_", "TLS", "SSL")):
+            if "ECONNREFUSED" not in upper and "ETIMEDOUT" not in upper:
+                return {"state": "open", "provider": "globalping", "family": family, "detail": "TCP+TLS reached"}
+        if "ENOTFOUND" in upper or "EAI_NONAME" in upper or "NO AAAA" in upper or "NO A RECORD" in upper:
+            states.append("dns_missing")
+        elif "ETIMEDOUT" in upper:
+            states.append("timeout")
+        elif "ECONNREFUSED" in upper or "EHOSTUNREACH" in upper or "ENETUNREACH" in upper:
+            states.append("closed")
+        else:
+            states.append("api_error")
+        if raw:
+            details.append(raw.strip().splitlines()[0][:100])
+
+    if "closed" in states:
+        return {"state": "closed", "provider": "globalping", "family": family, "detail": "; ".join(details[:2])}
+    if "timeout" in states:
+        return {"state": "timeout", "provider": "globalping", "family": family, "detail": "; ".join(details[:2])}
+    if states and all(s == "dns_missing" for s in states):
+        return {"state": "dns_missing", "provider": "globalping", "family": family, "detail": "; ".join(details[:2])}
+    return {"state": "api_error", "provider": "globalping", "family": family, "detail": "; ".join(details[:2]) or "inconclusive"}
+
+
+def verify_public_tcp_reachability(
+    public_base_url: str,
+    *,
+    probe_fn: Any = None,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """从外网在线探测双栈（IPv6 + IPv4）TCP 可达性。"""
+    raw = str(public_base_url or "").strip()
+    if not raw:
+        return {"status": "skipped", "reason": "empty_url"}
+    parsed = urllib.parse.urlsplit(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return {"status": "skipped", "reason": "invalid_url", "url": raw}
+    scheme = (parsed.scheme or "https").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    if _is_private_or_loopback_host(host):
+        return {"status": "skipped", "reason": "private_or_loopback_host", "host": host, "port": port}
+
+    def run_dual(fn: Any) -> dict[str, Any]:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f6 = pool.submit(fn, host, port, "6")
+            f4 = pool.submit(fn, host, port, "4")
+            return {"ipv6": f6.result(), "ipv4": f4.result()}
+
+    if probe_fn is not None:
+        fam_res = run_dual(probe_fn)
+    else:
+        fam_res = run_dual(lambda h, p, fam: _probe_edis_family(h, p, fam, timeout_sec=min(8.0, timeout_sec)))
+        if all((fam_res[k] or {}).get("state") == "api_error" for k in ("ipv6", "ipv4")):
+            fam_res = run_dual(lambda h, p, fam: _probe_globalping_family(h, p, scheme, fam, timeout_sec=timeout_sec))
+
+    s6 = str((fam_res["ipv6"] or {}).get("state") or "api_error")
+    s4 = str((fam_res["ipv4"] or {}).get("state") or "api_error")
+    open_families = [name for name, st in (("IPv6", s6), ("IPv4", s4)) if st == "open"]
+    if open_families:
+        return {"status": "reachable", "host": host, "port": port, "reachable_families": open_families, "families": fam_res}
+    if s6 in ("closed", "timeout") or s4 in ("closed", "timeout") or (s6 == "dns_missing" and s4 == "dns_missing"):
+        return {"status": "unreachable", "host": host, "port": port, "reachable_families": [], "families": fam_res}
+    return {"status": "unavailable", "host": host, "port": port, "reachable_families": [], "families": fam_res}
 
 
 # ---------------------------------------------------------------------------
@@ -130,9 +661,12 @@ def load_or_init_config(
     port_override: int | None = None,
     workspace_override: str | None = None,
     token_override: str | None = None,
-    persist_generated_token: bool = True,
+    public_url_override: str | None = None,
+    persist_generated_token: bool = False,
+    auto_generate_token: bool = True,
 ) -> tuple[dict[str, Any], Path]:
     cfg_path = Path(config_path).resolve() if config_path else (HERE / "config.json")
+    cfg_base = cfg_path.parent
     disk: dict[str, Any] = {}
     if cfg_path.is_file():
         with open(cfg_path, "r", encoding="utf-8-sig") as fh:
@@ -148,16 +682,27 @@ def load_or_init_config(
     if port_override is not None:
         cfg.setdefault("listen", {})["port"] = int(port_override)
     if workspace_override:
-        cfg.setdefault("workspace", {})["root"] = str(Path(workspace_override).resolve())
+        resolved_ws = str(Path(workspace_override).resolve())
+        cfg.setdefault("workspace", {})["default_dir"] = resolved_ws
+        cfg["workspace"]["root"] = resolved_ws
     if token_override:
         cfg.setdefault("auth", {})["token"] = str(token_override).strip()
+    if public_url_override:
+        cfg.setdefault("oauth", {})["public_base_url"] = str(public_url_override).strip().rstrip("/")
 
     ws_sec = cfg.setdefault("workspace", {})
-    ws_root = str(ws_sec.get("root") or ws_sec.get("default_dir") or HERE.parent).strip()
-    ws_sec["root"] = str(Path(ws_root).resolve())
+    ws_root = str(ws_sec.get("default_dir") or ws_sec.get("root") or "").strip()
+    if not ws_root:
+        ws_root = str(_default_clean_workspace_dir(cfg_base))
+    resolved_root = str(Path(ws_root).resolve())
+    ws_sec["default_dir"] = resolved_root
+    ws_sec["root"] = resolved_root
+
+    if not str((cfg.get("log") or {}).get("file") or "").strip():
+        cfg.setdefault("log", {})["file"] = str(cfg_base / "logs" / "server.log")
 
     auth_sec = cfg.setdefault("auth", {})
-    if auth_sec.get("enabled", True) and is_placeholder_token(auth_sec.get("token")):
+    if auto_generate_token and auth_sec.get("enabled", True) and is_placeholder_token(auth_sec.get("token")):
         new_tok = generate_strong_local_token()
         auth_sec["token"] = new_tok
         if persist_generated_token:
@@ -305,9 +850,9 @@ class HarnessMcpCore:
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
                     "pc-harness-mcp: Master-Worker orchestration MCP server. "
-                    "Call `harness_bootstrap` at session start to probe local worker tracks and read the Architect Contract. "
-                    "Use `list_dir`/`find_files`/`grep_search`/`read_file` for read-only inspection, `harness_dispatch` to "
-                    "assign coding work to the local worker (then STOP your turn immediately and wait for browser bridge wakeup), "
+                    "Call `harness_bootstrap` at session start to probe local worker tracks, inspect `worker_roster`, and read the Architect Contract. "
+                    "Use `list_dir`/`find_files`/`grep_search`/`read_file` for read-only inspection, `harness_dispatch` or `harness_dispatch_batch` to "
+                    "assign coding work to local workers (then STOP your turn immediately and wait for browser bridge wakeup), "
                     "`harness_audit` to inspect objective snapshot-based diffs, and `harness_resolve` to approve/rework/abort/answer."
                 ),
             }
@@ -407,8 +952,14 @@ class HarnessHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
     def server_close(self) -> None:
-        self.core.close()
-        super().server_close()
+        try:
+            orch = getattr(self.core, "orchestrator", None)
+            if orch is not None and hasattr(orch, "close"):
+                orch.close()
+            if hasattr(self.core, "close"):
+                self.core.close()
+        finally:
+            super().server_close()
 
 
 class HarnessRequestHandler(BaseHTTPRequestHandler):
@@ -798,7 +1349,11 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                 return
             self._respond_json(200, bridge.poll_tasks(tab_id, cid))
             return
-        if path in ("/bridge/pc-mcp-dual-bridge.user.js", "/bridge/pc-work-mcp-gemini.user.js"):
+        if path in (
+            "/bridge/gemini-local-mcp-bridge.user.js",
+            "/bridge/pc-mcp-dual-bridge.user.js",
+            "/bridge/pc-work-mcp-gemini.user.js",
+        ):
             self._handle_bridge_userscript()
             return
         self._respond_json(404, {"ok": False, "error": "bridge endpoint not found"})
@@ -813,12 +1368,14 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             if path == "/bridge/nudge_audit":
                 self._respond_json(200, bridge.nudge_audit(payload))
                 return
+            if path == "/bridge/check_public_url":
+                self._handle_bridge_check_public_url_post(payload)
+                return
             if path == "/bridge/task_result":
                 self._respond_json(200, bridge.report_task_result(payload))
                 return
             if path.startswith("/bridge/tasks/") and path.endswith("/complete"):
                 parts = [seg for seg in path.split("/") if seg]
-                # /bridge/tasks/<id>/complete -> parts = ['bridge', 'tasks', '<id>', 'complete']
                 if len(parts) == 4:
                     self._respond_json(200, bridge.complete_task(parts[2], payload))
                     return
@@ -830,8 +1387,50 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
         self._respond_json(404, {"ok": False, "error": "bridge endpoint not found"})
 
+    def _handle_bridge_check_public_url_post(self, payload: dict[str, Any]) -> None:
+        oauth_cfg = self.server.core.cfg.setdefault("oauth", {})
+        raw_url = str(payload.get("public_base_url") or "").strip().rstrip("/")
+        target_url = raw_url or str(oauth_cfg.get("public_base_url") or "").strip().rstrip("/")
+        save = bool(payload.get("save", False))
+        saved = False
+        if save:
+            if raw_url and not raw_url.startswith(("http://", "https://")):
+                raise ValueError("public_base_url must start with http:// or https://")
+            oauth_cfg["public_base_url"] = raw_url
+            if getattr(self.server, "oauth", None) is not None:
+                self.server.oauth.configured_base = raw_url
+            cfg_file = getattr(self.server.core, "config_path", None)
+            if cfg_file:
+                def set_pub(obj: dict[str, Any]) -> None:
+                    obj.setdefault("oauth", {})["public_base_url"] = raw_url
+                _sync_config_file(Path(cfg_file), set_pub)
+            saved = True
+            target_url = raw_url
+        if not target_url:
+            self._respond_json(200, {
+                "ok": True,
+                "saved": saved,
+                "public_base_url": "",
+                "check": {
+                    "status": "empty",
+                    "reason": "未填写公网入口 URL；请先填写公网域名与端口（如 https://example.com:15673）再测试。",
+                    "reachable_families": [],
+                    "families": {},
+                },
+            })
+            return
+        chk = verify_public_tcp_reachability(target_url)
+        self._respond_json(200, {
+            "ok": True,
+            "saved": saved,
+            "public_base_url": target_url,
+            "check": chk,
+        })
+
     def _handle_bridge_userscript(self) -> None:
-        script_path = HERE / "userscript" / "pc-mcp-dual-bridge.user.js"
+        script_path = HERE / "userscript" / "gemini-local-mcp-bridge.user.js"
+        if not script_path.is_file():
+            script_path = HERE / "userscript" / "pc-mcp-dual-bridge.user.js"
         host = (self.headers.get("Host") or "").strip() or f"127.0.0.1:{self.server.server_address[1]}"
         proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip() or "http"
         base_url = f"{proto}://{host}"
@@ -1089,9 +1688,12 @@ def make_server(
     *,
     core: HarnessMcpCore | None = None,
     oauth_state_dir: Path | None = None,
+    config_path: Path | None = None,
 ) -> tuple[HarnessHTTPServer, str, int]:
     host, port, retry_sec = parse_listen_config(cfg)
     mcp_core = core or HarnessMcpCore(cfg)
+    if config_path is not None:
+        mcp_core.config_path = Path(config_path)  # type: ignore[attr-defined]
     deadline = time.time() + max(0, retry_sec)
     while True:
         try:
@@ -1106,32 +1708,204 @@ def make_server(
             time.sleep(2.0)
 
 
+def _print_issued_token_banner(res: dict[str, Any], cfg_path: Path) -> None:
+    cfg_now, _ = load_or_init_config(cfg_path, auto_generate_token=False)
+    ws_sec = cfg_now.get("workspace") or {}
+    ws_dir = str(ws_sec.get("default_dir") or ws_sec.get("root") or _default_clean_workspace_dir(cfg_path.parent))
+    mcp_dir = _resolve_mcp_runtime_dir(Path(ws_dir)) if (ws_sec.get("default_dir") or ws_sec.get("root")) else HERE
+    if not (mcp_dir / "server.py").is_file():
+        mcp_dir = Path(ws_dir) if (Path(ws_dir) / "server.py").is_file() else HERE
+    _, port_now, _ = parse_listen_config(cfg_now)
+    ws_cfg_path = mcp_dir / "config.json"
+    print("\n" + "=" * 74)
+    print(f"【{SERVER_DISPLAY_NAME} · 本地鉴权 Token（仅首次生成/轮换时明文打印）】")
+    print(f"  鉴权 Token : {res['token']}")
+    print(f"  同步已写入 : {ws_cfg_path}")
+    print("  保存提示   : 连接 Google OAuth 授权页、Bearer 鉴权与油猴脚本均需使用该 Token，请妥善保存切勿泄露。")
+    print("=" * 74)
+    print("\n已在本地派发鉴权 token。下一步：")
+    print(f"1. 后续从安装目录启动服务：python \"{mcp_dir / 'server.py'}\"")
+    print("2. 连接 Google / Gemini 自定义 MCP 时，将该 token 作为 Bearer Token 或 OAuth 授权页口令。")
+    print(
+        f"3. 【必装】安装统一油猴桥接脚本 Gemini Local MCP Bridge（自动注入本机主从槽位地址与 Token）：\n"
+        f"   http://127.0.0.1:{port_now}/bridge/gemini-local-mcp-bridge.user.js?token={res['token']}\n"
+        f"   （注：本脚本与姐妹单兵项目 Gemini-Windows-Mcp [:15672] 共用，面板内明确区分两个独立后端、不做融合。）"
+    )
+
+
+def _prompt_optional_public_url(cfg_path: Path, explicit_url: str | None = None) -> None:
+    public_url = (explicit_url or "").strip().rstrip("/")
+    if not public_url and sys.stdin.isatty():
+        cur_cfg, _ = load_or_init_config(cfg_path, auto_generate_token=False)
+        if not str((cur_cfg.get("oauth") or {}).get("public_base_url") or "").strip():
+            try:
+                entered = input(
+                    "[可选] 若已配置公网反代域名连接 Google MCP，请输入公网入口 URL（如 https://example.com:15673，尚无或仅本机请回车）："
+                ).strip().rstrip("/")
+                if entered:
+                    public_url = entered
+            except (EOFError, KeyboardInterrupt):
+                pass
+    if public_url:
+        def set_pub(obj: dict[str, Any]) -> None:
+            obj.setdefault("oauth", {})["public_base_url"] = public_url
+        updated = _sync_config_file(cfg_path, set_pub)
+        ws_sec = updated.get("workspace") or {}
+        ws_dir_str = str(ws_sec.get("default_dir") or ws_sec.get("root") or "").strip()
+        for ws_cfg in _resolve_synced_config_paths(cfg_path, ws_dir_str):
+            _sync_config_file(ws_cfg, set_pub)
+
+
+def _run_interactive_token_wizard(cfg_path: Path, effective_cfg_path: Path) -> bool:
+    print(f"\n[{SERVER_NAME} 首次启动向导] 检测到尚未在本地派发鉴权 Token（连接 Google 服务前必须先完成本地派发）。")
+    try:
+        ans = input("是否现在自动生成并保存本机鉴权 Token？[Y/n]（直接回车生成，输入 n 退出）: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans in ("n", "no"):
+        return False
+    _prompt_optional_public_url(cfg_path)
+    res = issue_local_token(cfg_path, rotate=False)
+    if effective_cfg_path.resolve(strict=False) != cfg_path.resolve(strict=False) and res.get("issued"):
+        def sync_tok(obj: dict[str, Any]) -> None:
+            a = obj.setdefault("auth", {})
+            a["enabled"] = True
+            a["token"] = res["token"]
+        _sync_config_file(effective_cfg_path, sync_tok)
+    if res.get("issued"):
+        _print_issued_token_banner(res, effective_cfg_path)
+    try:
+        go = input("\n请确认已复制保存上述 Token，按回车键立即启动 Web2Pc-harness 服务（输入 q 暂不启动并退出）: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return go not in ("q", "quit", "exit")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="pc-harness-mcp —— 主从工作流编排 MCP 服务端")
+    parser = argparse.ArgumentParser(description=f"{SERVER_DISPLAY_NAME} —— 主从工作流编排 MCP 服务端")
     parser.add_argument("--config", default=None, help="配置文件路径（默认同目录 config.json）")
     parser.add_argument("--host", default=None, help="覆盖监听地址（默认 0.0.0.0）")
     parser.add_argument("--port", type=int, default=None, help="覆盖监听端口（默认 15673）")
-    parser.add_argument("--workspace", default=None, help="动态覆盖目标工作区根目录")
+    parser.add_argument("--workspace", default=None, help="指定工作区目录（首次运行时跳过交互选择）")
+    parser.add_argument("--use-desktop-workspace", action="store_true", help=f"显式在当前用户桌面创建 {MCP_RUNTIME_SUBDIR}-workspace 作为首次工作区")
+    parser.add_argument("--no-gui", action="store_true", help="首次选择工作区时不弹出 Windows 文件夹选择框")
     parser.add_argument("--token", default=None, help="覆盖本地 auth.token")
+    parser.add_argument("--public-url", default=None, help="设置或覆盖 oauth.public_base_url（反代/隧道公网地址）")
+    parser.add_argument("--issue-token", action="store_true", help="在本地派发并保存鉴权 token（连接 Google 服务前必须执行）")
+    parser.add_argument("--rotate-token", action="store_true", help="重新派发新的鉴权 token 并作废旧 OAuth 会话")
+    parser.add_argument("--token-status", action="store_true", help="查看当前本地鉴权 token 配置状态")
+    parser.add_argument("--check-public-url", nargs="?", const="", default=None, help="从外网双栈 TCP 探测公网入口是否可达")
+    parser.add_argument("--skip-tcp-check", action="store_true", help="启动时跳过外网公网地址双栈 TCP 自检锁")
     parser.add_argument("--dry-run", action="store_true", help="打印生效配置后退出")
     args = parser.parse_args(argv)
 
-    cfg, cfg_path = load_or_init_config(
-        args.config,
+    using_default_config = args.config is None
+    cfg_path = Path(args.config) if args.config else (HERE / "config.json")
+    tty_interactive = sys.stdin.isatty()
+    effective_cfg_path = cfg_path
+
+    def pause_if_double_clicked() -> None:
+        if using_default_config and tty_interactive:
+            try:
+                input("按回车键退出...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+
+    if not args.dry_run and not args.token_status and args.check_public_url is None:
+        try:
+            ws_init = ensure_first_run_workspace(
+                cfg_path,
+                requested_workspace=args.workspace,
+                interactive=tty_interactive,
+                use_gui=not args.no_gui,
+                allow_gui=not args.no_gui,
+                use_desktop_workspace=args.use_desktop_workspace,
+            )
+        except WorkspaceSelectionCancelled as exc:
+            print(f"[工作区未初始化] {exc}")
+            pause_if_double_clicked()
+            return 2
+        if ws_init.get("initialized_now"):
+            print(
+                f"[工作区已初始化] 模式={ws_init['mode']} | 工作区={ws_init['workspace_dir']} "
+                f"| MCP 安装目录={ws_init.get('mcp_dir', ws_init['workspace_dir'])} "
+                f"| 已一次性复制 {ws_init['copied_count']} 个文件"
+            )
+            if using_default_config and ws_init.get("mcp_dir"):
+                cand_cfg = Path(ws_init["mcp_dir"]) / "config.json"
+                if cand_cfg.is_file():
+                    effective_cfg_path = cand_cfg
+
+    if args.issue_token or args.rotate_token:
+        _prompt_optional_public_url(cfg_path, args.public_url)
+        res = issue_local_token(cfg_path, rotate=args.rotate_token)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("issued"):
+            _print_issued_token_banner(res, cfg_path)
+        else:
+            print("\n已存在本地鉴权 token；如需轮换并作废旧会话，请加 --rotate-token。")
+            print(f"（如忘记完整 token，可打开 {MCP_RUNTIME_SUBDIR}\\config.json 查看 auth.token 字段。）")
+        return 0
+
+    cfg, effective_cfg_path = load_or_init_config(
+        effective_cfg_path,
         host_override=args.host,
         port_override=args.port,
         workspace_override=args.workspace,
         token_override=args.token,
-        persist_generated_token=not args.dry_run,
+        public_url_override=args.public_url,
+        persist_generated_token=False,
+        auto_generate_token=False,
     )
+
+    if args.token_status:
+        tok = str((cfg.get("auth") or {}).get("token") or "").strip()
+        print(json.dumps({
+            "auth_enabled": bool((cfg.get("auth") or {}).get("enabled", True)),
+            "token_issued": is_local_token_configured(cfg),
+            "masked_token": mask_token(tok),
+            "config_path": str(effective_cfg_path),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.check_public_url is not None:
+        target_url = (args.check_public_url or "").strip() or str((cfg.get("oauth") or {}).get("public_base_url") or "").strip()
+        chk = verify_public_tcp_reachability(target_url)
+        print(json.dumps(chk, ensure_ascii=False, indent=2))
+        return 2 if chk.get("status") == "unreachable" else 0
+
+    if not args.dry_run and not is_local_token_configured(cfg):
+        if using_default_config and tty_interactive:
+            if not _run_interactive_token_wizard(cfg_path, effective_cfg_path):
+                print(f"已退出；待需要连接时可随时双击运行或执行 python server.py --issue-token。")
+                return 2
+            cfg, effective_cfg_path = load_or_init_config(
+                effective_cfg_path,
+                host_override=args.host,
+                port_override=args.port,
+                workspace_override=args.workspace,
+                token_override=args.token,
+                public_url_override=args.public_url,
+                persist_generated_token=False,
+                auto_generate_token=False,
+            )
+        else:
+            setup_logging(cfg, base_dir=effective_cfg_path.parent)
+            LOG.error(
+                "auth.enabled=true but auth.token is empty —— 拒绝启动。"
+                "请先在本地运行: python \"%s\" --issue-token --config \"%s\"",
+                Path(__file__).name,
+                effective_cfg_path,
+            )
+            return 2
 
     if args.dry_run:
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return 0
 
-    setup_logging(cfg, base_dir=cfg_path.parent)
+    setup_logging(cfg, base_dir=effective_cfg_path.parent)
 
-    srv, host, port = make_server(cfg, oauth_state_dir=cfg_path.parent)
+    srv, host, port = make_server(cfg, oauth_state_dir=effective_cfg_path.parent, config_path=effective_cfg_path)
     LOG.info(
         "%s %s listening on http://%s:%s/mcp (workspace=%s)",
         SERVER_NAME,
@@ -1140,6 +1914,17 @@ def main(argv: list[str] | None = None) -> int:
         port,
         srv.core.orchestrator.workspace,
     )
+
+    oauth_cfg = cfg.get("oauth") or {}
+    pub_url = str(oauth_cfg.get("public_base_url") or "").strip()
+    if oauth_cfg.get("enabled", True) and pub_url and oauth_cfg.get("startup_tcp_check", False) and not args.skip_tcp_check:
+        LOG.info("正在执行公网入口外网双栈 TCP 自检: %s", pub_url)
+        chk = verify_public_tcp_reachability(pub_url)
+        if chk.get("status") == "unreachable":
+            LOG.error("[自检锁拦截] 外网双栈 TCP 探测显示 %s 无法连通！请检查防火墙 admin\\add-firewall.ps1 与反代。", pub_url)
+            srv.shutdown()
+            srv.server_close()
+            return 2
 
     def shutdown_handler(signum: int, _frame: Any) -> None:
         LOG.info("signal %s received, shutting down", signum)

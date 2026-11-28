@@ -412,6 +412,181 @@ def _loopback_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _fallback_classify_probe(
+    *,
+    status: int | None = None,
+    body: Any = None,
+    stderr: str = "",
+    sse_error: Any = None,
+    exception: BaseException | None = None,
+    model_id: str = "",
+    content: str | None = None,
+    models: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Built-in fallback classifier matching `attribution.classify_probe` contract."""
+    parts: list[str] = []
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            try:
+                parts.append(json.dumps(body, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                parts.append(str(body))
+        else:
+            parts.append(str(body))
+    if sse_error is not None:
+        if isinstance(sse_error, (dict, list)):
+            try:
+                parts.append(json.dumps(sse_error, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                parts.append(str(sse_error))
+        else:
+            parts.append(str(sse_error))
+    if stderr:
+        parts.append(str(stderr))
+    if exception is not None:
+        parts.append(str(exception))
+    combined = "\n".join(p for p in parts if p).strip()
+    low = combined.lower()
+    model_list = list(models) if isinstance(models, list) else []
+    model_str = str(model_id or "").strip()
+
+    if status in (401, 403) or any(
+        kw in low for kw in ("unauthorized", "invalid api key", "invalid_api_key", "auth_failed", "authentication", "invalid token", "forbidden", "login required")
+    ):
+        return {
+            "ok": False,
+            "kind": "auth_failed",
+            "reason": "鉴权失败（401/403 或无效凭据）",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if any(
+        kw in low
+        for kw in (
+            "insufficient_quota",
+            "quota_exhausted",
+            "quota exceeded",
+            "quota exhausted",
+            "exceeded your current quota",
+            "billing",
+            "credit balance",
+            "out of quota",
+        )
+    ):
+        return {
+            "ok": False,
+            "kind": "quota_exhausted",
+            "reason": "额度已耗尽（quota_exhausted）",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if status == 429 or any(
+        kw in low for kw in ("rate_limit", "rate limit", "too many requests", "resource_exhausted", "ratelimit", "429")
+    ):
+        return {
+            "ok": False,
+            "kind": "rate_limited",
+            "reason": "请求触发限流（429 / rate_limited）",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if any(
+        kw in low for kw in ("model_not_found", "model not found", "no_model", "no model", "unknown model", "invalid model")
+    ):
+        return {
+            "ok": False,
+            "kind": "no_model",
+            "reason": "未找到可用模型或模型名无效",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if status is not None and status >= 400:
+        return {
+            "ok": False,
+            "kind": "http_error",
+            "reason": f"HTTP 错误（状态码 {status}）",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if exception is not None:
+        if isinstance(exception, (TimeoutError, socket.timeout, ConnectionError, OSError, urllib.error.URLError)) or any(
+            kw in low for kw in ("timed out", "timeout", "refused", "unreachable", "not found", "eof", "exited")
+        ):
+            return {
+                "ok": False,
+                "kind": "unreachable",
+                "reason": f"目标不可达或超时：{str(exception)[:160]}",
+                "model_id": model_str,
+                "detail": combined[:500],
+                "models": model_list,
+            }
+        return {
+            "ok": False,
+            "kind": "http_error",
+            "reason": f"请求异常：{str(exception)[:160]}",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if sse_error is not None or (isinstance(body, dict) and "error" in body):
+        if any(kw in low for kw in ("timed out", "timeout", "refused", "unreachable", "not found", "eof", "exited")):
+            return {
+                "ok": False,
+                "kind": "unreachable",
+                "reason": f"Worker 不可达或提前退出：{combined[:160]}",
+                "model_id": model_str,
+                "detail": combined[:500],
+                "models": model_list,
+            }
+        return {
+            "ok": False,
+            "kind": "http_error",
+            "reason": f"协议返回错误：{combined[:160]}",
+            "model_id": model_str,
+            "detail": combined[:500],
+            "models": model_list,
+        }
+
+    if content is not None:
+        if not str(content).strip():
+            return {
+                "ok": False,
+                "kind": "empty_output",
+                "reason": "Worker 响应为空输出",
+                "model_id": model_str,
+                "detail": combined[:500],
+                "models": model_list,
+            }
+        return {
+            "ok": True,
+            "kind": "ok",
+            "reason": "连通性探测成功",
+            "model_id": model_str,
+            "detail": str(content).strip()[:500],
+            "models": model_list,
+        }
+
+    return {
+        "ok": True,
+        "kind": "ok",
+        "reason": "连通性探测成功",
+        "model_id": model_str,
+        "detail": combined[:500],
+        "models": model_list,
+    }
+
+
 class _PendingInteraction:
     """Thread-safe holder for an in-flight `03_awaiting_approval` gate."""
 
@@ -434,12 +609,14 @@ class DriverRegistry:
         server_base_url: str = "http://127.0.0.1:15673",
         local_token: str = "",
         on_driver_event: Callable[[dict], None] | None = None,
+        on_driver_log: Callable[[str, int, str, str], None] | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve(strict=False)
         self.config: dict[str, Any] = dict(config or {})
         self.server_base_url = (server_base_url or "http://127.0.0.1:15673").rstrip("/")
         self.local_token = str(local_token or "")
         self._event_cb = on_driver_event
+        self._log_cb = on_driver_log
 
         self._lock = threading.RLock()
         self._probe_cache: dict[str, Any] | None = None
@@ -447,6 +624,7 @@ class DriverRegistry:
         self._active_runs: dict[str, dict[str, Any]] = {}
         self._pending_gates: dict[tuple[str, int], _PendingInteraction] = {}
         self._external_reports: set[tuple[str, int]] = set()
+        self._detected_models: dict[str, str] = {}
 
     def set_workspace(self, workspace: Path) -> None:
         with self._lock:
@@ -457,6 +635,20 @@ class DriverRegistry:
     def set_event_callback(self, cb: Callable[[dict], None]) -> None:
         with self._lock:
             self._event_cb = cb
+
+    def set_log_callback(self, cb: Callable[[str, int, str, str], None] | None) -> None:
+        with self._lock:
+            self._log_cb = cb
+
+    def _emit_log(self, tag: str, round_num: int, stream: str, line: str) -> None:
+        cb = self._log_cb
+        if cb is None:
+            return
+        safe_line = _redact_secrets(str(line), self.local_token)
+        try:
+            cb(str(tag), int(round_num), str(stream), safe_line)
+        except Exception:  # noqa: BLE001
+            pass
 
     def notify_external_report(self, tag: str, round_num: int) -> None:
         """Optional hint from server when `/worker/report` arrives before process exit."""
@@ -472,6 +664,7 @@ class DriverRegistry:
             "round": int(payload.get("round", 1)),
             "driver": str(payload.get("driver", "")),
             "worker_session_id": payload.get("worker_session_id"),
+            "model_id": str(payload.get("model_id") or ""),
             "status": str(payload.get("status", "failed")),
             "digest": _redact_secrets(str(payload.get("digest", "")), self.local_token),
             "verify_exit_code": payload.get("verify_exit_code"),
@@ -499,7 +692,12 @@ class DriverRegistry:
         except OSError:
             return -1
 
-    def _merged_track_cfg(self, track_name: str, profile: dict[str, Any]) -> dict[str, Any]:
+    def _merged_track_cfg(
+        self,
+        track_name: str,
+        profile: dict[str, Any],
+        cfg_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         cfg_drivers = self.config.get("drivers")
         base = dict(cfg_drivers.get(track_name, {})) if isinstance(cfg_drivers, dict) and isinstance(cfg_drivers.get(track_name), dict) else {}
         prof_drivers = profile.get("drivers")
@@ -507,7 +705,36 @@ class DriverRegistry:
             base.update(prof_drivers[track_name])
         if isinstance(profile.get(track_name), dict):
             base.update(profile[track_name])
+        if isinstance(cfg_override, dict):
+            base_env = dict(base.get("env")) if isinstance(base.get("env"), dict) else {}
+            for k, v in cfg_override.items():
+                if k == "env" and isinstance(v, dict):
+                    base_env.update(v)
+                    base["env"] = base_env
+                else:
+                    base[k] = v
         return base
+
+    def _find_worker_override(self, worker_id: str, profile: dict[str, Any]) -> dict[str, Any] | None:
+        wid = str(worker_id or "").strip()
+        if not wid:
+            return None
+        merged: dict[str, Any] = {}
+        for src in (self.config.get("workers"), profile.get("workers")):
+            if isinstance(src, list):
+                for item in src:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id = str(item.get("worker_id") or item.get("id") or "").strip()
+                    if item_id == wid:
+                        base_env = dict(merged.get("env")) if isinstance(merged.get("env"), dict) else {}
+                        for k, v in item.items():
+                            if k == "env" and isinstance(v, dict):
+                                base_env.update(v)
+                                merged["env"] = base_env
+                            else:
+                                merged[k] = v
+        return merged or None
 
     def probe_all(self, force_refresh: bool = False) -> dict:
         """0-Token static probe across 4 tracks: host_bridge, acp_stdio, spawn_cli, mailbox_wait."""
@@ -660,7 +887,11 @@ class DriverRegistry:
             },
         }
 
-    def _resolve_acp_argv(self, profile: dict[str, Any]) -> tuple[list[str] | None, str | None, bool]:
+    def _resolve_acp_argv(
+        self,
+        profile: dict[str, Any],
+        cfg_override: dict[str, Any] | None = None,
+    ) -> tuple[list[str] | None, str | None, bool]:
         """Returns (raw_argv, matched_binary_path, explicitly_configured_ready)."""
         cfg_drivers = self.config.get("drivers") if isinstance(self.config.get("drivers"), dict) else {}
         cfg_acp = cfg_drivers.get("acp_stdio") if isinstance(cfg_drivers.get("acp_stdio"), dict) else {}
@@ -671,6 +902,8 @@ class DriverRegistry:
             prof_acp.update(profile["acp_stdio"])
 
         merged = {**cfg_acp, **prof_acp}
+        if isinstance(cfg_override, dict):
+            merged.update(cfg_override)
         explicit_disabled = merged.get("enabled") is False
         explicit_ready = (
             not explicit_disabled
@@ -680,6 +913,7 @@ class DriverRegistry:
                 or bool(prof_acp.get("argv"))
                 or cfg_acp.get("enabled") is True
                 or cfg_acp.get("auto_spawn") is True
+                or (isinstance(cfg_override, dict) and (cfg_override.get("enabled") is True or bool(cfg_override.get("argv"))))
                 or profile.get("preferred_driver") == "acp_stdio"
             )
         )
@@ -743,8 +977,12 @@ class DriverRegistry:
             },
         }
 
-    def _resolve_spawn_cli_argv(self, profile: dict[str, Any]) -> list[str] | None:
-        cfg = self._merged_track_cfg("spawn_cli", profile)
+    def _resolve_spawn_cli_argv(
+        self,
+        profile: dict[str, Any],
+        cfg_override: dict[str, Any] | None = None,
+    ) -> list[str] | None:
+        cfg = self._merged_track_cfg("spawn_cli", profile, cfg_override=cfg_override)
         argv = cfg.get("argv") or profile.get("spawn_cmd")
         if isinstance(argv, list) and argv:
             return [str(x) for x in argv]
@@ -848,6 +1086,626 @@ class DriverRegistry:
         }
 
     # ------------------------------------------------------------------
+    # Multi-Worker Roster & On-Demand Deep Probe
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_acp_model_id(result_obj: Any) -> str:
+        """Passively extract model_id from ACP session/new or session/load result (READ-ONLY)."""
+        if not isinstance(result_obj, dict):
+            return ""
+        models = result_obj.get("models")
+        if isinstance(models, dict):
+            cur = models.get("currentModelId") or models.get("current_model_id")
+            if isinstance(cur, str) and cur.strip():
+                return cur.strip()
+        config_opts = result_obj.get("configOptions")
+        if isinstance(config_opts, list):
+            for opt in config_opts:
+                if isinstance(opt, dict) and str(opt.get("id") or "") == "model":
+                    val = opt.get("currentValue") or opt.get("value")
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        for key in ("model_id", "modelId", "model"):
+            val = result_obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    @staticmethod
+    def _extract_acp_tool_update_line(params: Any) -> str:
+        """Extract concise log line for ACP tool_call / tool_call_update notifications."""
+        if not isinstance(params, dict):
+            return ""
+        upd = params.get("update") if isinstance(params.get("update"), dict) else params
+        kind = str(upd.get("sessionUpdate") or upd.get("type") or "")
+        if "tool_call" not in kind and "toolCall" not in upd:
+            return ""
+        tc = upd.get("toolCall") if isinstance(upd.get("toolCall"), dict) else upd
+        title = str(tc.get("title") or tc.get("name") or tc.get("toolCallId") or kind or "tool_call").strip()
+        status = str(tc.get("status") or "").strip()
+        return f"[tool] {title} ({status})" if status else f"[tool] {title}"
+
+    def _collect_custom_workers(self, profile: dict[str, Any]) -> list[dict[str, Any]]:
+        """Collect custom worker definitions from config['workers'] and profile['workers'], merging by worker_id."""
+        by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for src in (self.config.get("workers"), profile.get("workers")):
+            if not isinstance(src, list):
+                continue
+            for item in src:
+                if not isinstance(item, dict):
+                    continue
+                wid = str(item.get("worker_id") or item.get("id") or "").strip()
+                if not wid:
+                    continue
+                if wid not in by_id:
+                    by_id[wid] = {}
+                    order.append(wid)
+                base_env = dict(by_id[wid].get("env")) if isinstance(by_id[wid].get("env"), dict) else {}
+                for k, v in item.items():
+                    if k == "env" and isinstance(v, dict):
+                        base_env.update(v)
+                        by_id[wid]["env"] = base_env
+                    else:
+                        by_id[wid][k] = v
+        return [by_id[wid] for wid in order]
+
+    def get_worker_roster(self, probe_result: dict | None = None) -> list[dict]:
+        """Build structured multi-worker capability roster for `harness_bootstrap()`."""
+        probe = probe_result if isinstance(probe_result, dict) else self.probe_all(force_refresh=False)
+        tracks = probe.get("tracks") if isinstance(probe.get("tracks"), dict) else {}
+        profile = self._load_worker_profile()
+        custom_workers = self._collect_custom_workers(profile)
+        custom_by_id: dict[str, dict[str, Any]] = {
+            str(w.get("worker_id") or w.get("id")): w for w in custom_workers
+        }
+
+        with self._lock:
+            detected_models = dict(self._detected_models)
+
+        default_names = {
+            "host_bridge": "Host Bridge (GUI)",
+            "acp_stdio": "ACP Stdio Worker",
+            "spawn_cli": "Spawn CLI Worker",
+            "mailbox_wait": "Mailbox Waiter",
+        }
+        default_caps = {
+            "host_bridge": ["code", "test", "gui", "session_resume"],
+            "acp_stdio": ["code", "test", "session_resume", "permission_gate"],
+            "spawn_cli": ["code", "test", "cli"],
+            "mailbox_wait": ["code", "test", "waiter_pull"],
+        }
+        standard_tracks = ("host_bridge", "acp_stdio", "spawn_cli", "mailbox_wait")
+
+        def _default_concurrency(drv: str, cfg_obj: dict[str, Any], track_info: dict[str, Any]) -> int:
+            if cfg_obj.get("concurrency") is not None:
+                try:
+                    return int(cfg_obj["concurrency"])
+                except (TypeError, ValueError):
+                    pass
+            if drv in ("acp_stdio", "spawn_cli"):
+                return 3
+            if drv == "host_bridge":
+                return 1
+            if drv == "mailbox_wait":
+                detail = track_info.get("detail") if isinstance(track_info.get("detail"), dict) else {}
+                try:
+                    active_w = int(detail.get("active_waiters", 0))
+                except (TypeError, ValueError):
+                    active_w = 0
+                return max(1, active_w or 1)
+            return 1
+
+        def _build_custom_entry(w: dict[str, Any], wid: str) -> dict[str, Any]:
+            drv = str(w.get("driver") or (wid if wid in TIER_BY_DRIVER else "acp_stdio")).strip()
+            track_info = tracks.get(drv) if isinstance(tracks.get(drv), dict) else {}
+            track_cfg = self._merged_track_cfg(drv, profile, cfg_override=w) if drv in TIER_BY_DRIVER else dict(w)
+            tier = str(w.get("tier") or track_info.get("tier") or TIER_BY_DRIVER.get(drv, "L0"))
+
+            if w.get("enabled") is False:
+                avail = False
+                ready = False
+                reason = str(w.get("reason") or "disabled by configuration")
+            elif drv in ("acp_stdio", "spawn_cli") and isinstance(w.get("argv"), list) and w["argv"]:
+                norm_argv, err = normalize_spawn_argv([str(x) for x in w["argv"]], workspace=self.workspace)
+                if err or not norm_argv:
+                    avail = False
+                    ready = False
+                    reason = str(err or f"invalid argv for {wid}")
+                else:
+                    avail = True
+                    ready = True
+                    reason = str(w.get("reason") or f"{drv} custom worker ({Path(str(w['argv'][0])).name})")
+            elif drv in TIER_BY_DRIVER:
+                avail = bool(track_info.get("available", False))
+                ready = bool(track_info.get("ready", False))
+                if not ready and avail and w.get("enabled") is True:
+                    ready = True
+                reason = str(w.get("reason") or track_info.get("reason") or "")
+            else:
+                avail = False
+                ready = False
+                reason = f"unknown driver: {drv}"
+
+            caps_raw = w.get("capabilities")
+            caps = (
+                [str(c) for c in caps_raw]
+                if isinstance(caps_raw, list)
+                else list(default_caps.get(drv, ["code", "test"]))
+            )
+            has_custom_argv = isinstance(w.get("argv"), list) and bool(w["argv"])
+            model_hint = str(
+                w.get("model_id")
+                or w.get("model")
+                or track_cfg.get("model_id")
+                or track_cfg.get("model")
+                or detected_models.get(wid)
+                or (detected_models.get(drv) if not has_custom_argv else "")
+                or ""
+            )
+            return {
+                "worker_id": wid,
+                "name": str(w.get("name") or default_names.get(wid, wid)),
+                "driver": drv,
+                "tier": tier,
+                "ready": bool(ready),
+                "available": bool(avail),
+                "concurrency": _default_concurrency(drv, w, track_info),
+                "capabilities": caps,
+                "model_id": model_hint,
+                "reason": reason,
+            }
+
+        roster: list[dict[str, Any]] = []
+        for track_name in standard_tracks:
+            if track_name in custom_by_id:
+                roster.append(_build_custom_entry(custom_by_id[track_name], track_name))
+                continue
+            track_info = tracks.get(track_name) if isinstance(tracks.get(track_name), dict) else {}
+            cfg = self._merged_track_cfg(track_name, profile)
+            caps_raw = cfg.get("capabilities")
+            caps = [str(c) for c in caps_raw] if isinstance(caps_raw, list) else list(default_caps[track_name])
+            model_hint = str(
+                cfg.get("model_id")
+                or cfg.get("model")
+                or detected_models.get(track_name)
+                or ""
+            )
+            roster.append(
+                {
+                    "worker_id": track_name,
+                    "name": str(cfg.get("name") or default_names[track_name]),
+                    "driver": track_name,
+                    "tier": str(track_info.get("tier") or TIER_BY_DRIVER[track_name]),
+                    "ready": bool(track_info.get("ready", False)),
+                    "available": bool(track_info.get("available", False)),
+                    "concurrency": _default_concurrency(track_name, cfg, track_info),
+                    "capabilities": caps,
+                    "model_id": model_hint,
+                    "reason": str(track_info.get("reason") or ""),
+                }
+            )
+
+        for w in custom_workers:
+            wid = str(w.get("worker_id") or w.get("id") or "").strip()
+            if wid and wid not in standard_tracks:
+                roster.append(_build_custom_entry(w, wid))
+
+        return roster
+
+    @staticmethod
+    def _extract_error_http_status(err_obj: Any) -> int | None:
+        if not isinstance(err_obj, dict):
+            return None
+        for key in ("status", "httpStatus", "http_status", "statusCode"):
+            val = err_obj.get(key)
+            if isinstance(val, int) and 100 <= val < 600:
+                return val
+        code = err_obj.get("code")
+        if isinstance(code, int) and 400 <= code < 600:
+            return code
+        data = err_obj.get("data")
+        if isinstance(data, dict):
+            return DriverRegistry._extract_error_http_status(data)
+        return None
+
+    def deep_probe(
+        self,
+        driver_name: str | None = None,
+        timeout_sec: float = 25.0,
+    ) -> dict:
+        """On-demand real connectivity / model probe (NEVER called by probe_all)."""
+        t0 = time.monotonic()
+        try:
+            from attribution import classify_probe as _classify  # type: ignore[import-not-found]
+        except ImportError:
+            _classify = _fallback_classify_probe
+
+        profile = self._load_worker_profile()
+        probe = self.probe_all(force_refresh=False)
+        worker_override: dict[str, Any] | None = None
+        chosen = driver_name
+        if not chosen:
+            chosen = probe.get("recommended_driver")
+        elif chosen not in TIER_BY_DRIVER:
+            worker_override = self._find_worker_override(str(chosen), profile)
+            if worker_override and worker_override.get("driver") in TIER_BY_DRIVER:
+                chosen = str(worker_override["driver"])
+
+        def _finish(drv: str, res: dict[str, Any]) -> dict[str, Any]:
+            latency_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return {
+                "ok": bool(res.get("ok", False)),
+                "driver": str(drv),
+                "kind": str(res.get("kind") or ("ok" if res.get("ok") else "unreachable")),
+                "reason": str(res.get("reason") or ""),
+                "model_id": str(res.get("model_id") or ""),
+                "latency_ms": latency_ms,
+                "detail": str(res.get("detail") or ""),
+            }
+
+        if not chosen or chosen not in TIER_BY_DRIVER:
+            err_msg = f"unknown or unready driver: {driver_name or 'none'}"
+            res = _classify(exception=ConnectionError(err_msg))
+            return _finish(str(driver_name or "none"), res)
+
+        if chosen == "acp_stdio":
+            return _finish("acp_stdio", self._deep_probe_acp_stdio(profile, worker_override, timeout_sec, _classify))
+        if chosen == "host_bridge":
+            return _finish("host_bridge", self._deep_probe_host_bridge(profile, worker_override, timeout_sec, _classify))
+        if chosen == "spawn_cli":
+            raw_argv = self._resolve_spawn_cli_argv(profile, cfg_override=worker_override)
+            norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace) if raw_argv else (None, "spawn_cli argv not configured")
+            cfg = self._merged_track_cfg("spawn_cli", profile, cfg_override=worker_override)
+            if cfg.get("enabled") is False:
+                res = _classify(exception=ConnectionError("spawn_cli disabled"))
+            elif err or not norm_argv:
+                res = _classify(exception=FileNotFoundError(err or "spawn_cli executable not found"))
+            else:
+                res = _classify(status=200, content=f"spawn_cli executable verified: {norm_argv[0]}")
+            return _finish("spawn_cli", res)
+        if chosen == "mailbox_wait":
+            waiters_path = self.workspace / ".harness" / "runtime" / "waiters.json"
+            mw = self._probe_mailbox_wait(profile, waiters_path, time.time())
+            if mw.get("ready"):
+                res = _classify(status=200, content=str(mw.get("reason") or "active waiter online"))
+            else:
+                res = _classify(exception=ConnectionError(str(mw.get("reason") or "no active waiters")))
+            return _finish("mailbox_wait", res)
+
+        res = _classify(exception=ConnectionError(f"unsupported driver: {chosen}"))
+        return _finish(str(chosen), res)
+
+    def _deep_probe_host_bridge(
+        self,
+        profile: dict[str, Any],
+        worker_override: dict[str, Any] | None,
+        timeout_sec: float,
+        classify_fn: Callable[..., dict[str, Any]],
+    ) -> dict[str, Any]:
+        cfg = self._merged_track_cfg("host_bridge", profile, cfg_override=worker_override)
+        if cfg.get("enabled") is False:
+            return classify_fn(exception=ConnectionError("host_bridge disabled by configuration"))
+        disc_path = Path(
+            cfg.get("discovery_path")
+            or os.environ.get("DSH_MCP_DISCOVERY_PATH")
+            or (Path.home() / ".dsh" / "mcp-bridge.json")
+        ).expanduser()
+        disc = read_json_safe(disc_path)
+        if not isinstance(disc, dict) or not disc.get("running"):
+            return classify_fn(exception=ConnectionError(f"host_bridge discovery unavailable at {disc_path}"))
+        if not is_pid_alive(disc.get("pid")):
+            return classify_fn(exception=ConnectionError(f"bridge host pid {disc.get('pid')} is not alive"))
+
+        host = str(disc.get("host") or "127.0.0.1")
+        connect_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+        port = int(disc.get("port") or 0)
+        url = str(disc.get("url") or f"http://{connect_host}:{port}/mcp")
+        token = str(disc.get("token") or cfg.get("token") or "")
+        rpc_timeout = max(0.5, min(float(timeout_sec), 10.0))
+
+        try:
+            ping_resp = self._host_bridge_rpc(url, token, "ping", {}, timeout=rpc_timeout)
+            if "error" in ping_resp:
+                err_obj = ping_resp["error"]
+                return classify_fn(
+                    status=self._extract_error_http_status(err_obj),
+                    body={"error": err_obj},
+                    sse_error=err_obj,
+                )
+            tools_resp = self._host_bridge_rpc(url, token, "tools/list", {}, timeout=rpc_timeout)
+            if "error" in tools_resp:
+                err_obj = tools_resp["error"]
+                return classify_fn(
+                    status=self._extract_error_http_status(err_obj),
+                    body={"error": err_obj},
+                    sse_error=err_obj,
+                )
+            tools_res = tools_resp.get("result") if isinstance(tools_resp.get("result"), dict) else {}
+            tools_list = tools_res.get("tools") if isinstance(tools_res.get("tools"), list) else []
+            return classify_fn(
+                status=200,
+                body=tools_resp,
+                content=f"host_bridge ping + tools/list OK ({len(tools_list)} tools)",
+            )
+        except urllib.error.HTTPError as http_exc:
+            err_body = ""
+            try:
+                err_body = http_exc.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                pass
+            return classify_fn(status=http_exc.code, body=err_body or str(http_exc))
+        except Exception as exc:  # noqa: BLE001
+            return classify_fn(exception=exc)
+
+    def _deep_probe_acp_stdio(
+        self,
+        profile: dict[str, Any],
+        worker_override: dict[str, Any] | None,
+        timeout_sec: float,
+        classify_fn: Callable[..., dict[str, Any]],
+    ) -> dict[str, Any]:
+        cfg = self._merged_track_cfg("acp_stdio", profile, cfg_override=worker_override)
+        raw_argv, exe_path, _ = self._resolve_acp_argv(profile, cfg_override=worker_override)
+        if not raw_argv or not exe_path:
+            return classify_fn(exception=FileNotFoundError("no ACP executable configured or discovered"))
+        norm_argv, err = normalize_spawn_argv(raw_argv, workspace=self.workspace)
+        if err or not norm_argv:
+            return classify_fn(exception=FileNotFoundError(err or "failed to normalize ACP argv"))
+
+        extra_env = dict(cfg.get("env")) if isinstance(cfg.get("env"), dict) else {}
+        worker_env = build_worker_env(extra_env=extra_env, allowlist=cfg.get("env_allowlist"))
+        try:
+            proc = subprocess.Popen(
+                norm_argv,
+                cwd=str(self.workspace),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=worker_env,
+                shell=False,
+                **_popen_platform_kwargs(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return classify_fn(exception=exc)
+
+        stdin_lock = threading.Lock()
+        rpc_lock = threading.Lock()
+        pending_rpc: dict[Any, dict[str, Any]] = {}
+        assistant_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+        id_seq = {"val": 0}
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        session_id: str | None = None
+        detected_model = ""
+        models_list: list[Any] = []
+
+        def _stderr_reader() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for raw_line in iter(proc.stderr.readline, b""):
+                    if not raw_line:
+                        break
+                    stderr_chunks.append(_decode_chunk(raw_line))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _stdout_reader() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                for raw_line in iter(proc.stdout.readline, b""):
+                    if not raw_line:
+                        break
+                    txt = _decode_chunk(raw_line).strip()
+                    if not txt:
+                        continue
+                    try:
+                        msg = json.loads(txt)
+                    except json.JSONDecodeError:
+                        assistant_chunks.append(txt + "\n")
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if "method" in msg and "id" in msg and msg["id"] is not None:
+                        req_id = msg["id"]
+                        method = str(msg.get("method") or "")
+                        if method == "ping":
+                            self._acp_write_json(proc, stdin_lock, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+                        elif method in ("session/request_permission", "approval/request", "user-questions/request"):
+                            self._acp_write_json(
+                                proc,
+                                stdin_lock,
+                                {"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}, "cancelled": True}},
+                            )
+                        else:
+                            self._acp_write_json(
+                                proc,
+                                stdin_lock,
+                                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unsupported: {method}"}},
+                            )
+                        continue
+                    if "method" in msg:
+                        method = str(msg.get("method") or "")
+                        if method in ("session/update", "notifications/message"):
+                            piece = self._extract_acp_update_text(msg.get("params"))
+                            if piece:
+                                assistant_chunks.append(piece)
+                        continue
+                    resp_id = msg.get("id")
+                    with rpc_lock:
+                        slot = pending_rpc.get(resp_id)
+                        if slot is None and resp_id is not None:
+                            slot = pending_rpc.get(str(resp_id))
+                        if slot is not None:
+                            slot["response"] = msg
+                            slot["event"].set()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with rpc_lock:
+                    for slot in pending_rpc.values():
+                        slot["eof"] = True
+                        slot["event"].set()
+
+        def _call_rpc(method: str, params: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+            with rpc_lock:
+                id_seq["val"] += 1
+                req_id = id_seq["val"]
+                ev = threading.Event()
+                slot: dict[str, Any] = {"event": ev, "response": None, "eof": False}
+                pending_rpc[req_id] = slot
+                pending_rpc[str(req_id)] = slot
+
+            if not self._acp_write_json(proc, stdin_lock, {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}):
+                with rpc_lock:
+                    pending_rpc.pop(req_id, None)
+                    pending_rpc.pop(str(req_id), None)
+                return None, f"failed to write `{method}` to ACP stdin"
+
+            try:
+                while not ev.wait(0.05):
+                    if time.monotonic() >= deadline:
+                        return None, f"ACP deep_probe timed out after {timeout_sec}s during {method}"
+                    if slot["eof"] or (proc.poll() is not None and not ev.is_set()):
+                        drain_deadline = time.monotonic() + 2.0
+                        while not ev.is_set() and not slot["eof"] and time.monotonic() < drain_deadline:
+                            ev.wait(0.05)
+                        if not ev.is_set():
+                            return None, f"ACP server exited (code={proc.returncode}) before `{method}` response"
+                return slot["response"], None
+            finally:
+                with rpc_lock:
+                    pending_rpc.pop(req_id, None)
+                    pending_rpc.pop(str(req_id), None)
+
+        t_out = threading.Thread(target=_stdout_reader, daemon=True)
+        t_err = threading.Thread(target=_stderr_reader, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        try:
+            init_resp, init_err = _call_rpc(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                    "clientInfo": {"name": "Web2Pc-harness", "version": "2.0.0"},
+                },
+            )
+            stderr_text = "".join(stderr_chunks)
+            if init_err or not init_resp or "error" in init_resp:
+                err_obj = (init_resp or {}).get("error") if isinstance(init_resp, dict) else None
+                return classify_fn(
+                    status=self._extract_error_http_status(err_obj),
+                    body={"error": err_obj} if err_obj is not None else None,
+                    stderr=stderr_text,
+                    sse_error=err_obj or init_err,
+                    exception=TimeoutError(init_err) if init_err and "timed out" in init_err else None,
+                )
+
+            new_resp, new_err = _call_rpc("session/new", {"cwd": str(self.workspace), "mcpServers": []})
+            stderr_text = "".join(stderr_chunks)
+            if new_err or not new_resp or "error" in new_resp:
+                err_obj = (new_resp or {}).get("error") if isinstance(new_resp, dict) else None
+                return classify_fn(
+                    status=self._extract_error_http_status(err_obj),
+                    body={"error": err_obj} if err_obj is not None else None,
+                    stderr=stderr_text,
+                    sse_error=err_obj or new_err,
+                    exception=TimeoutError(new_err) if new_err and "timed out" in new_err else None,
+                )
+
+            res_obj = new_resp.get("result") if isinstance(new_resp.get("result"), dict) else {}
+            session_id = str(res_obj.get("sessionId") or res_obj.get("session_id") or "")
+            # STRICT: Read-only passive model extraction; NEVER send session/set_config_option!
+            detected_model = self._extract_acp_model_id(res_obj)
+            if detected_model:
+                with self._lock:
+                    self._detected_models["acp_stdio"] = detected_model
+                    if isinstance(worker_override, dict):
+                        wid = str(worker_override.get("worker_id") or worker_override.get("id") or "").strip()
+                        if wid:
+                            self._detected_models[wid] = detected_model
+            models_meta = res_obj.get("models")
+            if isinstance(models_meta, dict) and isinstance(models_meta.get("availableModels"), list):
+                models_list = list(models_meta["availableModels"])
+
+            if not session_id:
+                return classify_fn(
+                    stderr=stderr_text,
+                    sse_error="session/new returned empty sessionId",
+                    model_id=detected_model,
+                    models=models_list,
+                )
+
+            prompt_resp, prompt_err = _call_rpc(
+                "session/prompt",
+                {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "只回复两个字符：OK"}],
+                },
+            )
+            stderr_text = "".join(stderr_chunks)
+            if prompt_err or not prompt_resp or "error" in prompt_resp:
+                err_obj = (prompt_resp or {}).get("error") if isinstance(prompt_resp, dict) else None
+                status_hint = self._extract_error_http_status(err_obj)
+                return classify_fn(
+                    status=status_hint,
+                    body={"error": err_obj} if err_obj is not None else None,
+                    stderr=stderr_text,
+                    sse_error=None if status_hint is not None else (err_obj or prompt_err),
+                    exception=TimeoutError(prompt_err) if prompt_err and "timed out" in prompt_err else None,
+                    model_id=detected_model,
+                    models=models_list,
+                )
+
+            prompt_res = prompt_resp.get("result") if isinstance(prompt_resp.get("result"), dict) else {}
+            result_text = self._extract_acp_result_text(prompt_res)
+            streamed_text = "".join(assistant_chunks)
+            combined = "\n".join(x for x in (streamed_text.strip(), result_text.strip()) if x).strip()
+            stop_reason = str(prompt_res.get("stopReason") or "end_turn")
+            if stop_reason in ("error", "failed", "cancelled"):
+                return classify_fn(
+                    body=prompt_res,
+                    stderr=stderr_text,
+                    sse_error=f"ACP stopReason={stop_reason}",
+                    model_id=detected_model,
+                    models=models_list,
+                )
+            return classify_fn(
+                status=200,
+                body=prompt_res,
+                stderr=stderr_text,
+                model_id=detected_model,
+                content=combined,
+                models=models_list,
+            )
+        finally:
+            if session_id and proc.poll() is None:
+                self._acp_write_json(
+                    proc,
+                    stdin_lock,
+                    {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}},
+                )
+                time.sleep(0.03)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+
+    # ------------------------------------------------------------------
     # Dispatch & Track Runners
     # ------------------------------------------------------------------
 
@@ -880,8 +1738,16 @@ class DriverRegistry:
             self._external_reports.discard((tag, round_num))
 
         probe = self.probe_all(force_refresh=True)
+        profile = self._load_worker_profile()
         wb = task.get("worker_binding") if isinstance(task.get("worker_binding"), dict) else {}
-        chosen = driver_name or wb.get("driver") or probe["recommended_driver"]
+        worker_id = str(wb.get("worker_id") or "").strip()
+        worker_override = self._find_worker_override(worker_id, profile) if worker_id else None
+        override_driver = (
+            str(worker_override.get("driver")).strip()
+            if isinstance(worker_override, dict) and worker_override.get("driver")
+            else None
+        )
+        chosen = driver_name or wb.get("driver") or override_driver or probe["recommended_driver"]
         if chosen and chosen not in TIER_BY_DRIVER:
             return {
                 "ok": False,
@@ -902,7 +1768,6 @@ class DriverRegistry:
             }
 
         existing_session_id = wb.get("worker_session_id")
-        profile = self._load_worker_profile()
 
         if chosen == "mailbox_wait":
             return {
@@ -922,6 +1787,8 @@ class DriverRegistry:
                 raw_log_path=raw_log_path,
                 rel_raw_log=rel_raw_log,
                 profile=profile,
+                worker_id=worker_id,
+                worker_override=worker_override,
             )
         if chosen == "acp_stdio":
             return self._dispatch_acp_stdio(
@@ -933,6 +1800,8 @@ class DriverRegistry:
                 rel_raw_log=rel_raw_log,
                 existing_session_id=existing_session_id,
                 profile=profile,
+                worker_id=worker_id,
+                worker_override=worker_override,
             )
         if chosen == "host_bridge":
             return self._dispatch_host_bridge(
@@ -943,6 +1812,8 @@ class DriverRegistry:
                 rel_raw_log=rel_raw_log,
                 existing_session_id=existing_session_id,
                 profile=profile,
+                worker_id=worker_id,
+                worker_override=worker_override,
             )
         return {
             "ok": False,
@@ -967,9 +1838,11 @@ class DriverRegistry:
         raw_log_path: Path,
         rel_raw_log: str,
         profile: dict[str, Any],
+        worker_id: str = "",
+        worker_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cfg = self._merged_track_cfg("spawn_cli", profile)
-        raw_argv = self._resolve_spawn_cli_argv(profile)
+        cfg = self._merged_track_cfg("spawn_cli", profile, cfg_override=worker_override)
+        raw_argv = self._resolve_spawn_cli_argv(profile, cfg_override=worker_override)
         if not raw_argv:
             return {
                 "ok": False,
@@ -1020,6 +1893,8 @@ class DriverRegistry:
             "PC_HARNESS_PROMPT_FILE": str(prompt_path),
             "PC_HARNESS_RAW_LOG": rel_raw_log,
         }
+        if worker_id:
+            extra_env["PC_HARNESS_WORKER_ID"] = worker_id
         if isinstance(cfg.get("env"), dict):
             for k, v in cfg["env"].items():
                 extra_env[str(k)] = str(v)
@@ -1056,6 +1931,8 @@ class DriverRegistry:
             "tag": tag,
             "round": round_num,
             "driver": "spawn_cli",
+            "worker_id": worker_id,
+            "model_id": str(cfg.get("model_id") or cfg.get("model") or ""),
             "proc": proc,
             "pid": proc.pid,
             "worker_session_id": session_id,
@@ -1111,9 +1988,10 @@ class DriverRegistry:
         started = state["last_activity"]
         chunks: list[str] = []
 
-        def _pump(pipe, prefix: str = "") -> None:
+        def _pump(pipe, stream_name: str, prefix: str = "") -> None:
             if pipe is None:
                 return
+            line_buf = ""
             try:
                 while True:
                     data = os.read(pipe.fileno(), 4096)
@@ -1132,16 +2010,23 @@ class DriverRegistry:
                                 fh.flush()
                         except OSError:
                             pass
+                    line_buf += safe_text.replace("\r\n", "\n").replace("\r", "\n")
+                    while "\n" in line_buf:
+                        ln, line_buf = line_buf.split("\n", 1)
+                        if ln:
+                            self._emit_log(tag, round_num, stream_name, ln)
             except Exception:  # noqa: BLE001
                 pass
             finally:
+                if line_buf:
+                    self._emit_log(tag, round_num, stream_name, line_buf)
                 try:
                     pipe.close()
                 except Exception:  # noqa: BLE001
                     pass
 
-        t_out = threading.Thread(target=_pump, args=(proc.stdout, ""), daemon=True)
-        t_err = threading.Thread(target=_pump, args=(proc.stderr, ""), daemon=True)
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout", ""), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", ""), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -1249,9 +2134,11 @@ class DriverRegistry:
         rel_raw_log: str,
         existing_session_id: str | None,
         profile: dict[str, Any],
+        worker_id: str = "",
+        worker_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cfg = self._merged_track_cfg("acp_stdio", profile)
-        raw_argv, _, _ = self._resolve_acp_argv(profile)
+        cfg = self._merged_track_cfg("acp_stdio", profile, cfg_override=worker_override)
+        raw_argv, _, _ = self._resolve_acp_argv(profile, cfg_override=worker_override)
         if not raw_argv:
             return {
                 "ok": False,
@@ -1281,6 +2168,8 @@ class DriverRegistry:
             "PC_HARNESS_PROMPT_FILE": str(prompt_path),
             "PC_HARNESS_RAW_LOG": rel_raw_log,
         }
+        if worker_id:
+            extra_env["PC_HARNESS_WORKER_ID"] = worker_id
         if isinstance(cfg.get("env"), dict):
             for k, v in cfg["env"].items():
                 extra_env[str(k)] = str(v)
@@ -1314,13 +2203,22 @@ class DriverRegistry:
 
         abort_event = threading.Event()
         handshake_done = threading.Event()
-        handshake_state: dict[str, Any] = {"ok": False, "session_id": None, "mode": "session_new", "error": None}
+        configured_model = str(cfg.get("model_id") or cfg.get("model") or "")
+        handshake_state: dict[str, Any] = {
+            "ok": False,
+            "session_id": None,
+            "mode": "session_new",
+            "model_id": configured_model,
+            "error": None,
+        }
         stdin_lock = threading.Lock()
 
         run_rec: dict[str, Any] = {
             "tag": tag,
             "round": round_num,
             "driver": "acp_stdio",
+            "worker_id": worker_id,
+            "model_id": configured_model,
             "proc": proc,
             "pid": proc.pid,
             "worker_session_id": existing_session_id,
@@ -1382,6 +2280,7 @@ class DriverRegistry:
             "mode": str(handshake_state["mode"]),
             "pid": proc.pid,
             "worker_session_id": handshake_state["session_id"],
+            "model_id": str(handshake_state.get("model_id") or ""),
             "error": None,
         }
 
@@ -1561,7 +2460,10 @@ class DriverRegistry:
                         break
                     txt = _decode_chunk(raw_line)
                     stderr_chunks.append(txt)
-                    _append_log(f"[stderr] {txt.rstrip()}")
+                    clean_ln = txt.rstrip("\r\n")
+                    _append_log(f"[stderr] {clean_ln}")
+                    if clean_ln:
+                        self._emit_log(tag, round_num, "stderr", clean_ln)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1580,6 +2482,7 @@ class DriverRegistry:
                         msg = json.loads(txt)
                     except json.JSONDecodeError:
                         assistant_chunks.append(txt + "\n")
+                        self._emit_log(tag, round_num, "stdout", txt)
                         continue
                     if not isinstance(msg, dict):
                         continue
@@ -1617,9 +2520,17 @@ class DriverRegistry:
                     if "method" in msg:
                         method = str(msg.get("method") or "")
                         if method in ("session/update", "notifications/message"):
-                            piece = self._extract_acp_update_text(msg.get("params"))
+                            params = msg.get("params")
+                            piece = self._extract_acp_update_text(params)
                             if piece:
                                 assistant_chunks.append(piece)
+                                for ln in piece.splitlines():
+                                    if ln:
+                                        self._emit_log(tag, round_num, "acp", ln)
+                            else:
+                                tool_ln = self._extract_acp_tool_update_line(params)
+                                if tool_ln:
+                                    self._emit_log(tag, round_num, "acp", tool_ln)
                         continue
 
                     # 3. JSON-RPC Response ('id' without 'method')
@@ -1645,15 +2556,18 @@ class DriverRegistry:
             with self._lock:
                 self._pending_gates[(tag, round_num)] = gate
                 cur_sid = run_rec.get("worker_session_id")
+                cur_model = str(run_rec.get("model_id") or "")
             with log_lock:
                 activity["awaiting_gate"] = True
 
+            self._emit_log(tag, round_num, "acp", f"[permission] {prompt_str}")
             self._emit_event(
                 {
                     "tag": tag,
                     "round": round_num,
                     "driver": "acp_stdio",
                     "worker_session_id": cur_sid,
+                    "model_id": cur_model,
                     "status": "awaiting_approval",
                     "digest": f"Awaiting approval: {prompt_str[:240]}",
                     "verify_exit_code": None,
@@ -1715,7 +2629,9 @@ class DriverRegistry:
                     if not in_gate and idle_el >= idle_timeout:
                         return None, f"ACP idle timeout ({idle_timeout:.1f}s) during {method}"
                     if slot["eof"] or (proc.poll() is not None and not ev.is_set()):
-                        ev.wait(0.05)
+                        drain_deadline = time.monotonic() + 2.0
+                        while not ev.is_set() and not slot["eof"] and time.monotonic() < drain_deadline:
+                            ev.wait(0.05)
                         if not ev.is_set():
                             return None, f"ACP server exited (code={proc.returncode}) before `{method}` response"
                 return slot["response"], None
@@ -1738,7 +2654,7 @@ class DriverRegistry:
                         "fs": {"readTextFile": False, "writeTextFile": False},
                         "terminal": False,
                     },
-                    "clientInfo": {"name": "pc-harness-mcp", "version": "1.0.0"},
+                    "clientInfo": {"name": "Web2Pc-harness", "version": "2.0.0"},
                 },
             )
             if init_err or not init_resp or "error" in init_resp:
@@ -1749,6 +2665,7 @@ class DriverRegistry:
 
             session_id: str | None = None
             mode = "session_new"
+            detected_model = str(run_rec.get("model_id") or "")
             if existing_session_id:
                 load_resp, load_err = _call_rpc(
                     "session/load",
@@ -1762,6 +2679,9 @@ class DriverRegistry:
                     res_obj = load_resp.get("result") if isinstance(load_resp.get("result"), dict) else {}
                     session_id = str(res_obj.get("sessionId") or res_obj.get("session_id") or existing_session_id)
                     mode = "session_resumed"
+                    m_hint = self._extract_acp_model_id(res_obj)
+                    if m_hint:
+                        detected_model = m_hint
 
             if not session_id:
                 new_resp, new_err = _call_rpc(
@@ -1783,11 +2703,23 @@ class DriverRegistry:
                     or f"acp_{uuid.uuid4().hex[:10]}"
                 )
                 mode = "session_new"
+                m_hint = self._extract_acp_model_id(res_obj)
+                if m_hint:
+                    detected_model = m_hint
+
+            if detected_model:
+                with self._lock:
+                    self._detected_models["acp_stdio"] = detected_model
+                    wid = str(run_rec.get("worker_id") or "").strip()
+                    if wid:
+                        self._detected_models[wid] = detected_model
 
             run_rec["worker_session_id"] = session_id
+            run_rec["model_id"] = detected_model
             handshake_state["ok"] = True
             handshake_state["session_id"] = session_id
             handshake_state["mode"] = mode
+            handshake_state["model_id"] = detected_model
             handshake_done.set()
 
             prompt_resp, prompt_err = _call_rpc(
@@ -1812,6 +2744,7 @@ class DriverRegistry:
                         "round": round_num,
                         "driver": "acp_stdio",
                         "worker_session_id": session_id,
+                        "model_id": detected_model,
                         "status": "failed",
                         "digest": extract_digest(combined_err) or combined_err[:500],
                         "verify_exit_code": proc.returncode,
@@ -1835,6 +2768,7 @@ class DriverRegistry:
                     "round": round_num,
                     "driver": "acp_stdio",
                     "worker_session_id": session_id,
+                    "model_id": detected_model,
                     "status": status,
                     "digest": digest,
                     "verify_exit_code": None,
@@ -1931,8 +2865,10 @@ class DriverRegistry:
         rel_raw_log: str,
         existing_session_id: str | None,
         profile: dict[str, Any],
+        worker_id: str = "",
+        worker_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        cfg = self._merged_track_cfg("host_bridge", profile)
+        cfg = self._merged_track_cfg("host_bridge", profile, cfg_override=worker_override)
         disc_path = Path(
             cfg.get("discovery_path")
             or os.environ.get("DSH_MCP_DISCOVERY_PATH")
@@ -1976,6 +2912,8 @@ class DriverRegistry:
             "tag": tag,
             "round": round_num,
             "driver": "host_bridge",
+            "worker_id": worker_id,
+            "model_id": str(cfg.get("model_id") or cfg.get("model") or ""),
             "pid": None,  # Never kill host GUI process on task abort!
             "host_pid": bridge_pid,
             "url": url,
@@ -2033,6 +2971,7 @@ class DriverRegistry:
     ) -> None:
         wall_timeout = float(cfg.get("wall_timeout_sec", DEFAULT_WALL_TIMEOUT_SEC))
         tool_name = str(cfg.get("send_tool") or "dsh_send_message")
+        model_hint = str(run_rec.get("model_id") or "")
         try:
             if not session_id:
                 create_tool = str(cfg.get("create_session_tool") or "dsh_create_session")
@@ -2082,12 +3021,14 @@ class DriverRegistry:
 
             if "error" in resp:
                 err_str = json.dumps(resp["error"], ensure_ascii=False)
+                self._emit_log(tag, round_num, "host_bridge", err_str)
                 self._emit_event(
                     {
                         "tag": tag,
                         "round": round_num,
                         "driver": "host_bridge",
                         "worker_session_id": session_id,
+                        "model_id": model_hint,
                         "status": "failed",
                         "digest": extract_digest(err_str) or err_str[:400],
                         "verify_exit_code": None,
@@ -2105,12 +3046,16 @@ class DriverRegistry:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     texts.append(block["text"])
             joined = "\n".join(texts).strip() or safe_dump
+            for ln in joined.splitlines():
+                if ln:
+                    self._emit_log(tag, round_num, "host_bridge", ln)
             self._emit_event(
                 {
                     "tag": tag,
                     "round": round_num,
                     "driver": "host_bridge",
                     "worker_session_id": session_id,
+                    "model_id": model_hint,
                     "status": "failed" if is_err else "done",
                     "digest": extract_digest(joined) or "host_bridge call completed.",
                     "verify_exit_code": None,
@@ -2122,12 +3067,14 @@ class DriverRegistry:
         except Exception as exc:  # noqa: BLE001
             if abort_event.is_set():
                 return
+            self._emit_log(tag, round_num, "host_bridge", f"host_bridge request failed: {exc}")
             self._emit_event(
                 {
                     "tag": tag,
                     "round": round_num,
                     "driver": "host_bridge",
                     "worker_session_id": session_id,
+                    "model_id": model_hint,
                     "status": "failed",
                     "digest": f"host_bridge request failed: {exc}",
                     "verify_exit_code": None,
@@ -2271,3 +3218,14 @@ class DriverRegistry:
             "killed": bool(killed),
             "cancelled_interaction": cancelled_gates,
         }
+
+    def wait_idle(self, timeout: float = 3.0) -> bool:
+        """Wait up to `timeout` seconds for active driver background threads to release log handles."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._active_runs:
+                    return True
+            time.sleep(0.02)
+        with self._lock:
+            return not self._active_runs
