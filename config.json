@@ -1,0 +1,67 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 15673,
+    "bind_retry_sec": 30
+  },
+  "auth": {
+    "enabled": true,
+    "token": "pch_7f9c2d4e8a1b6f30c5e9d2a4b8f1703e",
+    "health_requires_auth": false
+  },
+  "oauth": {
+    "enabled": true,
+    "public_base_url": "",
+    "authorize_password": "",
+    "access_token_ttl_sec": 28800,
+    "refresh_token_ttl_sec": 2592000,
+    "state_file": ".oauth_state.json"
+  },
+  "workspace": {
+    "root": "G:\\win10数据\\Desktop\\Gemini\\web-pc-harness",
+    "ignored_dirs": [],
+    "max_backup_bytes": 524288,
+    "max_output_chars": 32000
+  },
+  "harness": {
+    "max_rework_rounds": 3,
+    "idle_timeout_sec": 600,
+    "wall_timeout_sec": 3600,
+    "heartbeat_interval_sec": 15,
+    "missed_heartbeat_limit": 2,
+    "audit_max_inline_chars": 12000,
+    "audit_max_lines_per_file": 120
+  },
+  "drivers": {
+    "preferred_order": [
+      "host_bridge",
+      "acp_stdio",
+      "spawn_cli",
+      "mailbox_wait"
+    ],
+    "probe_cache_ttl_sec": 60,
+    "waiter_ttl_sec": 30,
+    "idle_timeout_sec": 600,
+    "wall_timeout_sec": 3600,
+    "host_bridge": {
+      "enabled": true,
+      "discovery_file": "~/.dsh/mcp-bridge.json"
+    },
+    "acp_stdio": {
+      "enabled": true,
+      "command": []
+    },
+    "spawn_cli": {
+      "enabled": true,
+      "command": []
+    },
+    "mailbox_wait": {
+      "enabled": true,
+      "waiter_ttl_sec": 30
+    }
+  },
+  "log": {
+    "file": "logs/server.log",
+    "level": "INFO"
+  }
+}
