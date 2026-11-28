@@ -41,7 +41,7 @@ Web 端 Gemini 是**主控架构师与验收官（Master）**，负责拆单与 
 运行 `status` 查看 `:15673` 是否在线，并记录返回的 `workspace` 路径（`worker_ctl.py` 会自动读取本目录 `config.json` 的端口与 Token，无需手输密钥）：
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" status
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" status
 ```
 
 - `"ok": true` → 记住返回的 `"workspace"`，后续所有读写测试均在该工作区内进行。
@@ -54,7 +54,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 运行 `wait` 挂起等待主控派单（工具每秒自动续租心跳，主控探针看到 `L1 ready` 后才会派单）：
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" wait --timeout 180
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" wait --timeout 180
 ```
 
 - **领到工单（退出码 `0`，`"task"` 非空）**：记下这 5 个关键字段进入第 3 步：
@@ -74,7 +74,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 3. 严格在 `allowed_paths` 范围内修改代码。
 4. 若单步耗时超过 2 分钟（如大型编译/长测试），中途顺手打一发心跳防止主控判失联：
    ```powershell
-   python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" heartbeat --tag <工单tag> --note "正在执行测试"
+   python "<你的工作区>\Web2Pc-harness\worker_ctl.py" heartbeat --tag <工单tag> --note "正在执行测试"
    ```
 
 ---
@@ -84,7 +84,7 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 若发现必须改动 `allowed_paths` 之外的文件，或关键业务逻辑不明确，严禁硬猜，立即挂起提问（会自动唤醒远端网页主控/人类手机会话拍板）：
 
 ```powershell
-python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" ask --tag <工单tag> --prompt "需要同步修改 config.py 才能生效，是否允许？" --options "允许修改,保持原样" --wait --timeout 300
+python "<你的工作区>\Web2Pc-harness\worker_ctl.py" ask --tag <工单tag> --prompt "需要同步修改 config.py 才能生效，是否允许？" --options "允许修改,保持原样" --wait --timeout 300
 ```
 
 拿到返回的 `"answer"` 后，严格按裁决继续。
@@ -113,11 +113,11 @@ python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.p
 
 - **任务完成且自检通过**：
   ```powershell
-  python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" report --tag <工单tag> --status done --verify-exit-code 0 --verify-summary "tests passed" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
+  python "<你的工作区>\Web2Pc-harness\worker_ctl.py" report --tag <工单tag> --status done --verify-exit-code 0 --verify-summary "tests passed" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
   ```
 - **被阻塞或失败需主控介入**：
   ```powershell
-  python "G:\win10数据\Desktop\Gemini\web-pc-harness\pc-harness-mcp\worker_ctl.py" report --tag <工单tag> --status failed --verify-exit-code 1 --verify-summary "报错简述" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
+  python "<你的工作区>\Web2Pc-harness\worker_ctl.py" report --tag <工单tag> --status failed --verify-exit-code 1 --verify-summary "报错简述" --digest-file "<workspace>/.harness/runs/<tag>/my_digest_r<round>.md"
   ```
 
 #### 6.3 在最终文本回复末尾附 `===DIGEST===` 围栏（L2 / L3 / L3+ 双保险）

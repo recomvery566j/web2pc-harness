@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         pc-mcp Dual Bridge (Solo 15672 + Harness 15673)
-// @namespace    https://pc-work-mcp.local/
-// @version      2.0.0
-// @description  统一连接 Gemini 网页端与本地 pc-work-mcp（🛠 单兵台 :15672）及 pc-harness-mcp（🎯 主从台 :15673）：支持双槽位一键秒切与按会话记忆、输入框手敲草稿礼貌避让锁、L1 应急催审按钮，同时 100% 保留首轮会话异步捕获、文件上传追踪自动发送与图片/视频/音频下载落盘能力。
+// @name         Gemini Local MCP Bridge
+// @namespace    https://github.com/recomvery566j/
+// @version      2.1.0
+// @description  Gemini 网页端统一本地桥接脚本 —— 按槽位独立对接两个职责不同、物理分立的开源后端（不做后端融合）：🛠 单兵工作台底座 Gemini-Windows-Mcp (:15672) 与 🎯 主从编排调度台 Web2Pc-Harness (:15673)。支持双槽位一键秒切与按会话记忆、草稿避让锁、跨设备会话自动同步与多派发合批唤醒。
 // @match        https://gemini.google.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -17,6 +17,25 @@
 // @run-at       document-idle
 // ==/UserScript==
 
+/*
+ * ============================================================================
+ * 【双独立项目说明 · 物理分立不做融合】
+ * 本油猴脚本仅在浏览器端提供统一槽位切换与会话桥接，后端对应两个完全独立的开源仓库：
+ *
+ *   1. 🛠 单兵工作台底座 —— Gemini-Windows-Mcp (默认 :15672)
+ *      仓库: https://github.com/recomvery566j/Gemini-Windows-Mcp
+ *      定位: Web 端 Gemini 亲自读写本地文件、执行 PowerShell/Python/Bash、上传下载媒体。
+ *
+ *   2. 🎯 主从编排调度台 —— Web2Pc-Harness (默认 :15673)
+ *      仓库: https://github.com/recomvery566j/web2pc-harness
+ *      定位: Web 端 Gemini 仅作只读侦察、拆单派发与增量 Diff 验收；本地独立 Worker 多路并行施工。
+ *
+ * 为什么要拆成两个独立服务而不合并成一个 MCP？
+ *   - 物理收缴主控写权限，根治主控越俎代庖亲自改代码；
+ *   - 规避云端 MCP 网关对同一服务端点缓存历史工具列表造成的单兵/主从工具面串扰。
+ * ============================================================================
+ */
+
 (function () {
   'use strict';
 
@@ -30,13 +49,16 @@
   pageWin.__pcMcpDualBridgeActive = true;
 
   // -------------------------------------------------------------------------
-  // 服务端动态注入占位符（兼容 pc-work-mcp 与 pc-harness-mcp 双端在线安装链接）
+  // 服务端动态注入占位符（兼容 Gemini-Windows-Mcp 与 Web2Pc-Harness 双端在线安装链接）
   // -------------------------------------------------------------------------
   const EMBEDDED_WORK_BASE_URL = "__PC_WORK_MCP_BASE_URL__";
   const EMBEDDED_WORK_TOKEN = "__PC_WORK_MCP_TOKEN__";
   const EMBEDDED_HARNESS_BASE_URL = "__PC_HARNESS_MCP_BASE_URL__";
   const EMBEDDED_HARNESS_TOKEN = "__PC_HARNESS_MCP_TOKEN__";
   const EMBEDDED_DEFAULT_SLOT = "__EMBEDDED_DEFAULT_SLOT__";
+
+  const SOLO_REPO_URL = 'https://github.com/recomvery566j/Gemini-Windows-Mcp';
+  const HARNESS_REPO_URL = 'https://github.com/recomvery566j/web2pc-harness';
 
   // 存储键：solo 槽位 100% 沿用旧版键名，老用户升级零配置无缝继承
   const KEY_SOLO_BASE_URL = 'pc_work_mcp_base_url';
@@ -56,7 +78,8 @@
     solo: {
       id: 'solo',
       shortBadge: '🛠 单兵',
-      panelTitle: '🛠 单兵台 (:15672)',
+      panelTitle: '🛠 Gemini-Windows-Mcp 单兵台 (:15672)',
+      repoUrl: SOLO_REPO_URL,
       accent: '#3b82f6',
       accentBg: 'rgba(37, 99, 235, 0.22)',
       accentBorder: 'rgba(96, 165, 250, 0.55)',
@@ -65,7 +88,8 @@
     harness: {
       id: 'harness',
       shortBadge: '🎯 主从',
-      panelTitle: '🎯 主从台 (:15673)',
+      panelTitle: '🎯 Web2Pc-Harness 主从台 (:15673)',
+      repoUrl: HARNESS_REPO_URL,
       accent: '#f59e0b',
       accentBg: 'rgba(217, 119, 6, 0.24)',
       accentBorder: 'rgba(251, 191, 36, 0.6)',
@@ -569,7 +593,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Gemini 会话 ID & DOM 输入框探测工具（全量基于 createElement，严禁 innerHTML）
+  // Gemini 会话 ID & DOM 输入框探测工具（全量基于 createElement，零动态 HTML 拼接，兼容 TrustedHTML）
   // -------------------------------------------------------------------------
   function getConversationIdFromUrl() {
     const m = location.pathname.match(/^\/app\/([A-Za-z0-9_-]{6,64})/i);
@@ -820,47 +844,73 @@
     if (!promptText) return;
     const box = getEditorBox();
     if (!box) throw new Error('未找到 Gemini 输入框');
-    const textVal = String(promptText);
-    const norm = (s) => String(s || '').replace(/\u200b/g, '').trim();
-    const isTextArea = box.tagName === 'TEXTAREA' || box.tagName === 'INPUT';
-    const before = isTextArea ? norm(box.value) : norm(box.textContent);
-
+    const text = String(promptText);
     box.focus();
-    try {
-      document.execCommand('insertText', false, textVal);
-    } catch (_) {}
 
-    const afterExec = isTextArea ? norm(box.value) : norm(box.textContent);
-    const probe = norm(textVal).slice(0, 24);
-    const insertedOk =
-      afterExec !== before && (!probe || afterExec.includes(probe));
-
-    if (!insertedOk) {
-      if (isTextArea) {
-        box.value = before ? `${box.value}\n${textVal}` : textVal;
-      } else {
-        // Gemini Web enforces TrustedHTML: create <p> via DOM APIs without touching innerHTML.
-        if (before === '' || (box.classList && box.classList.contains('ql-blank'))) {
-          while (box.firstChild) box.removeChild(box.firstChild);
-        }
-        const frag = document.createDocumentFragment();
-        const lines = textVal.split(/\r?\n/);
-        for (const line of lines) {
-          const p = document.createElement('p');
-          if (line === '') {
-            p.appendChild(document.createElement('br'));
-          } else {
-            p.textContent = line;
-          }
-          frag.appendChild(p);
-        }
-        box.appendChild(frag);
-        if (box.classList) box.classList.remove('ql-blank');
-      }
-      dispatchComposerEvents(box, textVal);
-    } else {
+    if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+      const proto = box.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(box, text);
+      else box.value = text;
       box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(250);
+      return;
     }
+
+    const expectedMinLen = Math.max(1, Math.floor(text.trim().length * 0.5));
+    const getComposerLen = () =>
+      (box.innerText || box.textContent || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+    const selectAllAndDelete = () => {
+      try {
+        box.focus();
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand('delete', false, null);
+      } catch (_) {}
+    };
+
+    // Stage 1: Synthetic Clipboard Paste
+    selectAllAndDelete();
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      box.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+    } catch (_) {}
+    await sleep(60);
+
+    // Stage 2: execCommand('insertText') Fallback
+    if (getComposerLen() < expectedMinLen) {
+      selectAllAndDelete();
+      try {
+        document.execCommand('insertText', false, text);
+      } catch (_) {}
+      await sleep(60);
+    }
+
+    // Stage 3: TrustedHTML-Safe Paragraph DOM Construction + InputEvent Fallback
+    if (getComposerLen() < expectedMinLen) {
+      const pNodes = text.replace(/\r\n/g, '\n').split('\n').map((ln) => {
+        const p = document.createElement('p');
+        p.textContent = ln || '\u200B';
+        return p;
+      });
+      box.replaceChildren(...pNodes);
+      if (box.classList) box.classList.remove('ql-blank');
+      try {
+        box.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertFromPaste', data: text }));
+      } catch (_) {
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    // Settle wait so Angular/Quill send button unlocks reliably
     await sleep(250);
   }
 
@@ -1888,8 +1938,12 @@
       conversation_id: getConversationIdFromUrl() || lastSyncedCid || '',
       url: location.href,
     };
-    if (activeHarness && activeHarness.tag) {
-      payload.tag = activeHarness.tag;
+    const nudgeTargetTag =
+      (activeHarness && (activeHarness.awaiting_approval_tag || activeHarness.tag)) ||
+      (activeHarness && Array.isArray(activeHarness.active_tags) && activeHarness.active_tags[0]) ||
+      '';
+    if (nudgeTargetTag) {
+      payload.tag = nudgeTargetTag;
     }
     if (note && String(note).trim()) {
       payload.note = String(note).trim();
@@ -2183,12 +2237,24 @@
   }
 
   function formatActiveHarnessBadge(ah) {
-    if (!ah || !ah.tag) return '';
-    const r = ah.round || 1;
+    if (!ah || typeof ah !== 'object') return '';
     const st = String(ah.status || '').toLowerCase();
-    if (st === 'awaiting_approval') {
-      return `🎯 ${ah.tag} · R${r} 待拍板`;
+    if (ah.awaiting_approval_tag || st === 'awaiting_approval') {
+      const urgentTag = ah.awaiting_approval_tag || ah.tag;
+      return urgentTag ? `🎯 ${urgentTag} 待拍板` : '🎯 待拍板';
     }
+    const totalInBatch = Number(ah.total_in_batch) || 0;
+    const completedInBatch = Number(ah.completed_in_batch) || 0;
+    const activeCount = Number(ah.active_count) || 0;
+    if (totalInBatch > 1) {
+      const batchLabel = ah.batch_id || '并行';
+      return `🎯 ${batchLabel} (${completedInBatch}/${totalInBatch} 完成${activeCount ? ` · ${activeCount}运行中` : ''})`;
+    }
+    if (activeCount > 1) {
+      return `🎯 并行 ${activeCount} 单运行中`;
+    }
+    if (!ah.tag) return '';
+    const r = ah.round || 1;
     if (st === 'running' || st === 'queued') {
       return `🎯 ${ah.tag} · R${r}`;
     }
@@ -2213,7 +2279,13 @@
     // 更新右侧 L1 应急催审快捷按钮显隐
     if (activeSlot === 'harness') {
       pillNudgeBtnEl.style.display = 'inline-flex';
-      const hasRunningTag = Boolean(activeHarness && activeHarness.tag);
+      const hasRunningTag = Boolean(
+        activeHarness &&
+        (activeHarness.tag ||
+          activeHarness.batch_id ||
+          Number(activeHarness.active_count) > 0 ||
+          activeHarness.awaiting_approval_tag)
+      );
       pillNudgeBtnEl.style.borderColor = hasRunningTag ? 'rgba(251, 191, 36, 0.65)' : 'rgba(255, 255, 255, 0.18)';
       pillNudgeBtnEl.style.color = hasRunningTag ? '#fde68a' : '#d4d4d8';
     } else {
@@ -2261,8 +2333,9 @@
       const harnessBadge = formatActiveHarnessBadge(activeHarness);
       if (harnessBadge) {
         const st = String((activeHarness && activeHarness.status) || '').toLowerCase();
-        dotEl.style.background = st === 'awaiting_approval' ? '#f59e0b' : '#10b981';
-        if (st === 'awaiting_approval') {
+        const isUrgent = st === 'awaiting_approval' || Boolean(activeHarness && activeHarness.awaiting_approval_tag);
+        dotEl.style.background = isUrgent ? '#f59e0b' : '#10b981';
+        if (isUrgent) {
           pillEl.style.borderColor = '#f59e0b';
         }
         labelEl.textContent = harnessBadge;
@@ -2317,7 +2390,7 @@
 
     slotBadgeEl = document.createElement('button');
     slotBadgeEl.type = 'button';
-    slotBadgeEl.title = '点击一键秒切槽位：🛠 单兵台(:15672) ↔ 🎯 主从台(:15673)';
+    slotBadgeEl.title = '点击一键秒切槽位：🛠 Gemini-Windows-Mcp 单兵台(:15672) ↔ 🎯 Web2Pc-Harness 主从台(:15673)';
     Object.assign(slotBadgeEl.style, {
       padding: '2px 8px',
       borderRadius: '999px',
@@ -2335,7 +2408,7 @@
     });
 
     statusAreaEl = document.createElement('div');
-    statusAreaEl.title = '点击打开 pc-mcp 双槽位连接与权限设置面板';
+    statusAreaEl.title = '点击打开 Gemini Local MCP Bridge 双独立后端连接与权限设置面板';
     Object.assign(statusAreaEl.style, {
       display: 'inline-flex',
       alignItems: 'center',
@@ -2837,12 +2910,43 @@
 
     const cid = getConversationId();
     const h3 = document.createElement('h3');
-    h3.textContent = 'pc-mcp Dual Bridge v2.0 · 双槽位本地桥接控制台';
+    h3.textContent = 'Gemini Local MCP Bridge v2.1 · 双独立后端桥接控制台';
     Object.assign(h3.style, { margin: '0 0 6px 0', fontSize: '16px' });
 
     const info = document.createElement('div');
     info.textContent = `当前会话: ${cid ? `https://gemini.google.com/app/${cid}` : '(首轮暂无链接 ID，将在首轮生成后自动捕获同步)'} | Tab: ${TAB_ID}`;
-    Object.assign(info.style, { fontSize: '12px', color: '#93c5fd', marginBottom: '12px', wordBreak: 'break-all' });
+    Object.assign(info.style, { fontSize: '12px', color: '#93c5fd', marginBottom: '10px', wordBreak: 'break-all' });
+
+    const repoBanner = document.createElement('div');
+    Object.assign(repoBanner.style, {
+      background: 'rgba(24, 24, 27, 0.95)',
+      border: '1px solid #3f3f46',
+      borderRadius: '8px',
+      padding: '8px 10px',
+      marginBottom: '10px',
+      fontSize: '11.5px',
+      lineHeight: '1.55',
+      color: '#d4d4d8',
+    });
+    const repoNote = document.createElement('div');
+    repoNote.textContent = '📌 架构边界说明：以下两个槽位对应两个功能定位不同、物理分立的独立开源项目（后端绝不合并，避免主控越权改代码及云端网关工具缓存串扰）：';
+    Object.assign(repoNote.style, { marginBottom: '5px', color: '#e4e4e7' });
+    const repoLinksRow = document.createElement('div');
+    Object.assign(repoLinksRow.style, { display: 'flex', flexWrap: 'wrap', gap: '12px' });
+    const mkRepoLink = (label, href, color) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = label;
+      Object.assign(a.style, { color, textDecoration: 'underline', fontWeight: '600' });
+      return a;
+    };
+    repoLinksRow.appendChild(mkRepoLink('🛠 单兵工作台底座：Gemini-Windows-Mcp (:15672) ↗', SOLO_REPO_URL, '#60a5fa'));
+    repoLinksRow.appendChild(mkRepoLink('🎯 主从编排调度台：Web2Pc-Harness (:15673) ↗', HARNESS_REPO_URL, '#fbbf24'));
+    repoBanner.appendChild(repoNote);
+    repoBanner.appendChild(repoLinksRow);
+    card.appendChild(repoBanner);
 
     // --- 顶栏：双槽位一键秒切器 & 按会话记忆开关 ---
     const slotSwitchBar = document.createElement('div');
@@ -3029,10 +3133,36 @@
       if (bridgeSnap && typeof bridgeSnap.connected_tabs === 'number') {
         lines.push(`活跃浏览器标签页: ${bridgeSnap.connected_tabs}`);
       }
-      if (ah && ah.tag) {
-        lines.push(`当前活跃工单: ${ah.tag} · Round ${ah.round || 1} · 状态 [${ah.status || 'running'}]`);
+      const totalInBatch = ah ? (Number(ah.total_in_batch) || 0) : 0;
+      const completedInBatch = ah ? (Number(ah.completed_in_batch) || 0) : 0;
+      const activeCount = ah ? (Number(ah.active_count) || 0) : 0;
+      const activeTags = ah && Array.isArray(ah.active_tags) ? ah.active_tags.filter(Boolean) : [];
+      const hasBatchInfo = Boolean(
+        ah && (ah.batch_id || totalInBatch > 0 || activeCount > 0 || activeTags.length > 0 || ah.awaiting_approval_tag)
+      );
+      if (ah && (ah.tag || hasBatchInfo)) {
+        if (ah.tag) {
+          lines.push(`当前活跃工单: ${ah.tag} · Round ${ah.round || 1} · 状态 [${ah.status || 'running'}]`);
+        } else if (activeCount > 0) {
+          lines.push(`当前活跃工单: 并行 ${activeCount} 单运行中`);
+        }
         if (ah.title) lines.push(`工单标题: ${ah.title}`);
-        harnessLiveMsg.style.color = '#fde68a';
+        if (ah.batch_id || totalInBatch > 0) {
+          const batchParts = [];
+          if (ah.batch_id) batchParts.push(`批次 ${ah.batch_id}`);
+          if (totalInBatch > 0) batchParts.push(`${completedInBatch}/${totalInBatch} 完成`);
+          if (activeCount > 0) batchParts.push(`${activeCount} 运行中`);
+          lines.push(`并行进度: ${batchParts.join(' · ')}`);
+        } else if (activeCount > 1) {
+          lines.push(`并发运行数: ${activeCount}`);
+        }
+        if (activeTags.length > 0) {
+          lines.push(`活跃工单列表: ${activeTags.join(', ')}`);
+        }
+        if (ah.awaiting_approval_tag) {
+          lines.push(`⚠️ 待拍板工单: ${ah.awaiting_approval_tag}`);
+        }
+        harnessLiveMsg.style.color = (ah.awaiting_approval_tag || ah.status === 'awaiting_approval') ? '#fbbf24' : '#fde68a';
       } else {
         lines.push('当前活跃工单: 暂无运行中工单（空闲待命）');
         harnessLiveMsg.style.color = '#d4d4d8';
@@ -4174,7 +4304,7 @@
       padding: '10px',
     });
     const soloConnTitle = document.createElement('div');
-    soloConnTitle.textContent = '🛠 槽位 1 · 单兵台 (pc-work-mcp)';
+    soloConnTitle.textContent = '🛠 槽位 1 · Gemini-Windows-Mcp 单兵台 (:15672)';
     Object.assign(soloConnTitle.style, { fontSize: '12px', fontWeight: '700', color: '#93c5fd', marginBottom: '8px' });
     const fSoloUrl = makeField('本地地址', getSlotBaseUrl('solo'), 'text', DEFAULT_SOLO_URL);
     const fSoloTok = makeField('本地鉴权 Token', getSlotToken('solo'), 'password', 'pcmcp_...');
@@ -4190,7 +4320,7 @@
       padding: '10px',
     });
     const harnessConnTitle = document.createElement('div');
-    harnessConnTitle.textContent = '🎯 槽位 2 · 主从台 (pc-harness-mcp)';
+    harnessConnTitle.textContent = '🎯 槽位 2 · Web2Pc-Harness 主从台 (:15673)';
     Object.assign(harnessConnTitle.style, { fontSize: '12px', fontWeight: '700', color: '#fcd34d', marginBottom: '8px' });
     const fHarnessUrl = makeField('本地地址', getSlotBaseUrl('harness'), 'text', DEFAULT_HARNESS_URL);
     const fHarnessTok = makeField('本地鉴权 Token', getSlotToken('harness'), 'password', 'pch_...');
@@ -4505,7 +4635,7 @@
     GM_registerMenuCommand('🔔 [主从] 唤醒主控审计 (POST /bridge/nudge_audit)', () => {
       triggerNudgeAudit().catch(() => {});
     });
-    GM_registerMenuCommand('🔐 打开 pc-mcp 双槽位连接与权限面板', openConfigModal);
+    GM_registerMenuCommand('🔐 打开 Gemini Local MCP Bridge 控制台', openConfigModal);
     GM_registerMenuCommand('🔄 立即同步当前会话 ID', () => syncSession(true));
   }
 
@@ -4530,7 +4660,7 @@
       }
       const waitStart = Date.now();
       while (Date.now() - waitStart < 25000) {
-        if (findComposer() && !isGenerating()) break;
+        if (getEditorBox() && !isGenerating()) break;
         await sleep(400);
       }
       await sleep(1200);

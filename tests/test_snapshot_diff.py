@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,7 @@ from snapshot_diff import (  # noqa: E402
     DEFAULT_IGNORE_FILES,
     DEFAULT_IGNORE_GLOBS,
     capture_baseline,
+    check_scope_conflicts,
     compute_audit_diff,
     rollback_to_baseline,
 )
@@ -58,6 +60,7 @@ class TestSnapshotDiffAndRollback(unittest.TestCase):
                 "detail_files",
                 "max_inline_chars",
                 "max_lines_per_file",
+                "sibling_scopes",
             ],
         )
         self.assertEqual(sig_diff.parameters["round_num"].default, 1)
@@ -65,10 +68,22 @@ class TestSnapshotDiffAndRollback(unittest.TestCase):
         self.assertIsNone(sig_diff.parameters["detail_files"].default)
         self.assertEqual(sig_diff.parameters["max_inline_chars"].default, 12_000)
         self.assertEqual(sig_diff.parameters["max_lines_per_file"].default, 120)
+        self.assertEqual(sig_diff.parameters["sibling_scopes"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(sig_diff.parameters["sibling_scopes"].default)
 
         sig_rb = inspect.signature(rollback_to_baseline)
-        self.assertEqual(list(sig_rb.parameters.keys()), ["workspace", "tag", "round_num"])
+        self.assertEqual(
+            list(sig_rb.parameters.keys()),
+            ["workspace", "tag", "round_num", "only_files", "exclude_scopes"],
+        )
         self.assertEqual(sig_rb.parameters["round_num"].default, 1)
+        self.assertEqual(sig_rb.parameters["only_files"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(sig_rb.parameters["only_files"].default)
+        self.assertEqual(sig_rb.parameters["exclude_scopes"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(sig_rb.parameters["exclude_scopes"].default)
+
+        sig_sc = inspect.signature(check_scope_conflicts)
+        self.assertEqual(list(sig_sc.parameters.keys()), ["scope_a", "scope_b"])
 
         sig_ro = inspect.signature(ReadonlyToolset.__init__)
         self.assertEqual(
@@ -416,6 +431,191 @@ class TestReadonlyToolset(unittest.TestCase):
             res_new = small_cap_tools.call_tool("read_file", {"path": "switched.txt"})
             self.assertFalse(res_new["isError"])
             self.assertIn("workspace-two-ok", res_new["content"][0]["text"])
+
+
+class TestConcurrentScopeIsolation(unittest.TestCase):
+    """Covers v2.0 check_scope_conflicts, compute_audit_diff(sibling_scopes=...), and selective rollback."""
+
+    def test_check_scope_conflicts_disjoint_and_overlapping_cases(self) -> None:
+        # Disjoint files, directories, and globs
+        self.assertEqual(check_scope_conflicts(["src/a.py"], ["src/b.py"]), [])
+        self.assertEqual(check_scope_conflicts(["src"], ["src_other/a.py"]), [])
+        self.assertEqual(check_scope_conflicts(["frontend/*.ts"], ["backend/*.py"]), [])
+        self.assertEqual(check_scope_conflicts(["frontend/*.py"], ["backend/*.py"]), [])
+        self.assertEqual(check_scope_conflicts(["tests/test_a_*.py"], ["tests/test_b_*.py"]), [])
+        self.assertEqual(check_scope_conflicts(["*.py"], ["*.ts"]), [])
+
+        # Exact matches & path normalization (backslashes, leading ./ or /, trailing /)
+        self.assertTrue(check_scope_conflicts(["src/a.py"], ["src/a.py"]))
+        self.assertTrue(check_scope_conflicts([r".\src\a.py"], ["/src/a.py"]))
+        self.assertTrue(check_scope_conflicts(["src/"], ["src"]))
+
+        if os.name == "nt":
+            self.assertTrue(check_scope_conflicts(["Src/Mod_A.py"], ["src/mod_a.py"]))
+
+        # Directory prefix containment & **
+        self.assertTrue(check_scope_conflicts(["src"], ["src/sub/a.py"]))
+        self.assertTrue(check_scope_conflicts(["src/"], ["src/a.py"]))
+        self.assertTrue(check_scope_conflicts(["src/**"], ["src/sub/a.py"]))
+        self.assertTrue(check_scope_conflicts(["src"], ["src/**"]))
+
+        # Non-glob vs glob and dir prefix vs glob
+        self.assertTrue(check_scope_conflicts(["tests/test_foo.py"], ["tests/test_*.py"]))
+        self.assertTrue(check_scope_conflicts(["server.py"], ["*.py"]))
+        self.assertTrue(check_scope_conflicts(["src/server.py"], ["*.py"]))
+        self.assertTrue(check_scope_conflicts(["tests"], ["tests/*.py"]))
+
+        # Glob vs glob intersection (common witness path vs disjoint patterns)
+        self.assertTrue(check_scope_conflicts(["tests/test_*.py"], ["tests/*_api.py"]))
+        self.assertTrue(check_scope_conflicts(["tests/test_*.py"], ["tests/*_auth.py"]))
+        self.assertTrue(check_scope_conflicts(["src/**/foo.py"], ["src/foo.py"]))
+        self.assertTrue(check_scope_conflicts(["**/foo.py"], ["foo.py"]))
+
+        # Empty / None / unrestricted wildcards always conflict
+        self.assertTrue(check_scope_conflicts(None, ["src/a.py"]))
+        self.assertTrue(check_scope_conflicts(["src/a.py"], []))
+        self.assertTrue(check_scope_conflicts(None, None))
+        self.assertTrue(check_scope_conflicts(["   "], ["src/a.py"]))
+        for wild in ("*", "**", "**/*", ".", "/", "./"):
+            self.assertTrue(
+                check_scope_conflicts([wild], ["src/a.py"]),
+                f"Expected unrestricted wildcard {wild!r} to conflict",
+            )
+            self.assertTrue(
+                check_scope_conflicts(["src/a.py"], [wild]),
+                f"Expected unrestricted wildcard {wild!r} to conflict",
+            )
+
+    def test_concurrent_audit_diff_sibling_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "mod_a.py").write_text("A = 1\n", encoding="utf-8")
+            (ws / "mod_b.py").write_text("B = 1\n", encoding="utf-8")
+            (ws / "clean.py").write_text("C = 1\n", encoding="utf-8")
+
+            capture_baseline(ws, "T-01", round_num=1)
+            capture_baseline(ws, "T-02", round_num=1)
+
+            # Default run without sibling_scopes includes sibling_scoped_files == []
+            no_sib = compute_audit_diff(ws, "T-01", round_num=1)
+            self.assertEqual(no_sib["sibling_scoped_files"], [])
+            err_res = compute_audit_diff(ws, "T-MISSING", round_num=1)
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(err_res["sibling_scoped_files"], [])
+
+            # Concurrent edits by T-01 and T-02
+            (ws / "mod_a.py").write_text("A = 2\n", encoding="utf-8")
+            (ws / "mod_b.py").write_text("B = 2\n", encoding="utf-8")
+
+            audit_t01 = compute_audit_diff(
+                ws,
+                "T-01",
+                round_num=1,
+                scope_files=["mod_a.py"],
+                sibling_scopes=["mod_b.py"],
+            )
+            self.assertTrue(audit_t01["ok"])
+            self.assertEqual(audit_t01["modified_files"], ["mod_a.py"])
+            self.assertEqual(audit_t01["added_files"], [])
+            self.assertEqual(audit_t01["deleted_files"], [])
+            self.assertEqual(audit_t01["changed_files"], ["mod_a.py"])
+            self.assertEqual(audit_t01["out_of_scope_files"], [])
+            self.assertEqual(audit_t01["sibling_scoped_files"], ["mod_b.py"])
+            self.assertEqual(audit_t01["stats"], {"added": 0, "modified": 1, "deleted": 0})
+            self.assertIn("mod_a.py", audit_t01["diff_text"])
+            self.assertNotIn("mod_b.py", audit_t01["diff_text"])
+
+            # Now introduce a rogue out-of-scope edit
+            (ws / "rogue.txt").write_text("rogue edit\n", encoding="utf-8")
+            audit_rogue = compute_audit_diff(
+                ws,
+                "T-01",
+                round_num=1,
+                scope_files=["mod_a.py"],
+                sibling_scopes=["mod_b.py"],
+            )
+            self.assertEqual(audit_rogue["added_files"], ["rogue.txt"])
+            self.assertEqual(audit_rogue["modified_files"], ["mod_a.py"])
+            self.assertEqual(audit_rogue["changed_files"], ["mod_a.py", "rogue.txt"])
+            self.assertEqual(audit_rogue["out_of_scope_files"], ["rogue.txt"])
+            self.assertEqual(audit_rogue["sibling_scoped_files"], ["mod_b.py"])
+            self.assertEqual(audit_rogue["stats"], {"added": 1, "modified": 1, "deleted": 0})
+            self.assertIn("rogue.txt", audit_rogue["diff_text"])
+            self.assertNotIn("mod_b.py", audit_rogue["diff_text"])
+
+            # When ONLY sibling file changed relative to scope, changed_files becomes []
+            (ws / "mod_a.py").write_text("A = 1\n", encoding="utf-8")
+            (ws / "rogue.txt").unlink()
+            audit_only_sib = compute_audit_diff(
+                ws,
+                "T-01",
+                round_num=1,
+                scope_files=["mod_a.py"],
+                sibling_scopes=["mod_b.py"],
+            )
+            self.assertTrue(audit_only_sib["ok"])
+            self.assertEqual(audit_only_sib["changed_files"], [])
+            self.assertEqual(audit_only_sib["out_of_scope_files"], [])
+            self.assertEqual(audit_only_sib["sibling_scoped_files"], ["mod_b.py"])
+            self.assertEqual(audit_only_sib["diff_text"], "")
+            self.assertEqual(audit_only_sib["stats"], {"added": 0, "modified": 0, "deleted": 0})
+
+    def test_concurrent_rollback_exclude_scopes_and_only_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "mod_a.py").write_text("A = 1\n", encoding="utf-8")
+            (ws / "mod_b.py").write_text("B = 1\n", encoding="utf-8")
+            (ws / "deleted_b.py").write_text("DEL_B = 1\n", encoding="utf-8")
+
+            capture_baseline(ws, "T-01", round_num=1)
+
+            # T-01 edits mod_a.py and creates rogue.txt
+            (ws / "mod_a.py").write_text("A = 999\n", encoding="utf-8")
+            (ws / "rogue.txt").write_text("rogue\n", encoding="utf-8")
+            # T-02 edits mod_b.py, adds sib/added_b.py, deletes deleted_b.py
+            (ws / "mod_b.py").write_text("B = 2\n", encoding="utf-8")
+            (ws / "sib").mkdir()
+            (ws / "sib" / "added_b.py").write_text("NEW_B = 1\n", encoding="utf-8")
+            (ws / "deleted_b.py").unlink()
+
+            rb = rollback_to_baseline(
+                ws,
+                "T-01",
+                round_num=1,
+                exclude_scopes=["mod_b.py", "sib/", "deleted_b.py"],
+            )
+            self.assertTrue(rb["ok"])
+            self.assertEqual(rb["restored_files"], ["mod_a.py"])
+            self.assertEqual(rb["removed_added_files"], ["rogue.txt"])
+            self.assertEqual(
+                rb["skipped_sibling_files"],
+                ["deleted_b.py", "mod_b.py", "sib/added_b.py"],
+            )
+
+            # Verify T-01's edits reverted & rogue deleted, while T-02's files untouched
+            self.assertEqual((ws / "mod_a.py").read_text(encoding="utf-8"), "A = 1\n")
+            self.assertFalse((ws / "rogue.txt").exists())
+            self.assertEqual((ws / "mod_b.py").read_text(encoding="utf-8"), "B = 2\n")
+            self.assertEqual((ws / "sib" / "added_b.py").read_text(encoding="utf-8"), "NEW_B = 1\n")
+            self.assertFalse((ws / "deleted_b.py").exists())
+
+            # Verify only_files restricts rollback and exclude_scopes still wins on overlap
+            (ws / "mod_a.py").write_text("A = 888\n", encoding="utf-8")
+            (ws / "rogue2.txt").write_text("keep\n", encoding="utf-8")
+            rb_only = rollback_to_baseline(
+                ws,
+                "T-01",
+                round_num=1,
+                only_files=["mod_a.py", "mod_b.py"],
+                exclude_scopes=["mod_b.py"],
+            )
+            self.assertTrue(rb_only["ok"])
+            self.assertEqual(rb_only["restored_files"], ["mod_a.py"])
+            self.assertEqual(rb_only["removed_added_files"], [])
+            self.assertEqual(rb_only["skipped_sibling_files"], ["mod_b.py"])
+            self.assertEqual((ws / "mod_a.py").read_text(encoding="utf-8"), "A = 1\n")
+            self.assertTrue((ws / "rogue2.txt").exists())
+            self.assertEqual((ws / "mod_b.py").read_text(encoding="utf-8"), "B = 2\n")
 
 
 if __name__ == "__main__":

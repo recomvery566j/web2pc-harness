@@ -819,6 +819,403 @@ class TestDriversAndProbe(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    # ------------------------------------------------------------------
+    # 5. v2.0 Multi-Worker Roster, Per-Worker Override, Deep Probe, Log Stream, Concurrency
+    # ------------------------------------------------------------------
+
+    def test_get_worker_roster_and_per_worker_override(self) -> None:
+        waiters_path = self.ws / ".harness" / "runtime" / "waiters.json"
+        drivers.atomic_write_json(
+            waiters_path,
+            {
+                "waiters": {
+                    "w1": {"worker_id": "w1", "last_seen": time.time() - 2.0},
+                    "w2": {"worker_id": "w2", "last_seen": time.time() - 3.0},
+                }
+            },
+        )
+        custom_cli_script = Path(self._tmp.name) / "custom_cli_worker.py"
+        custom_cli_script.write_text(
+            "import os\n"
+            "print('env_flag=' + os.environ.get('CUSTOM_WORKER_ENV', 'missing'), flush=True)\n"
+            "print('===DIGEST===\\nCustom worker ' + os.environ.get('PC_HARNESS_WORKER_ID', '') + ' ok.\\n===END_DIGEST===', flush=True)\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {
+                "workers": [
+                    {
+                        "worker_id": "spawn_cli",
+                        "name": "Overridden Spawn",
+                        "driver": "spawn_cli",
+                        "concurrency": 5,
+                        "capabilities": ["code", "lint"],
+                    },
+                    {
+                        "worker_id": "custom-cli",
+                        "name": "Custom CLI Worker",
+                        "driver": "spawn_cli",
+                        "argv": [sys.executable, "-u", str(custom_cli_script)],
+                        "env": {"CUSTOM_WORKER_ENV": "enabled_v2"},
+                        "concurrency": 2,
+                        "capabilities": ["code", "test", "fast"],
+                        "model_id": "custom-model-v2",
+                    },
+                ]
+            },
+        )
+
+        def _fake_resolve(exe: str, workspace=None):  # noqa: ANN001
+            if exe in ("acpx", "dsh", "agy_acp_server", "agy_acp_server.exe", "codex-acp", "claude-agent-acp"):
+                return None
+            return orig_resolve(exe, workspace=workspace)
+
+        orig_resolve = drivers._resolve_executable
+        with mock.patch("drivers._resolve_executable", side_effect=_fake_resolve):
+            reg = drivers.DriverRegistry(self.ws)
+            roster = reg.get_worker_roster()
+
+        by_id = {r["worker_id"]: r for r in roster}
+        self.assertIn("host_bridge", by_id)
+        self.assertIn("acp_stdio", by_id)
+        self.assertIn("spawn_cli", by_id)
+        self.assertIn("mailbox_wait", by_id)
+        self.assertIn("custom-cli", by_id)
+
+        self.assertEqual(by_id["host_bridge"]["concurrency"], 1)
+        self.assertEqual(by_id["acp_stdio"]["concurrency"], 3)
+        self.assertEqual(by_id["mailbox_wait"]["concurrency"], 2)
+        self.assertEqual(by_id["spawn_cli"]["concurrency"], 5)
+        self.assertEqual(by_id["spawn_cli"]["name"], "Overridden Spawn")
+
+        custom_entry = by_id["custom-cli"]
+        self.assertTrue(custom_entry["ready"])
+        self.assertTrue(custom_entry["available"])
+        self.assertEqual(custom_entry["driver"], "spawn_cli")
+        self.assertEqual(custom_entry["concurrency"], 2)
+        self.assertEqual(custom_entry["model_id"], "custom-model-v2")
+        self.assertEqual(custom_entry["capabilities"], ["code", "test", "fast"])
+
+        # Dispatch with worker_binding.worker_id="custom-cli" and verify per-worker argv + env merge
+        done_ev = threading.Event()
+        events: list[dict] = []
+        reg2 = drivers.DriverRegistry(self.ws, on_driver_event=lambda e: (events.append(e), done_ev.set()))
+        disp = reg2.dispatch_task(
+            {"tag": "T-CUSTOM-01", "round": 1, "worker_binding": {"worker_id": "custom-cli"}},
+            "# Custom Worker Prompt",
+        )
+        self.assertTrue(disp["ok"], msg=str(disp))
+        self.assertEqual(disp["driver"], "spawn_cli")
+        self.assertTrue(done_ev.wait(timeout=6.0))
+        self.assertEqual(events[-1]["status"], "done")
+        self.assertIn("Custom worker custom-cli ok.", events[-1]["digest"])
+        raw_log = (self.ws / events[-1]["raw_log_path"]).read_text(encoding="utf-8")
+        self.assertIn("env_flag=enabled_v2", raw_log)
+        deadline_c = time.monotonic() + 3.0
+        while reg2._active_runs and time.monotonic() < deadline_c:
+            time.sleep(0.02)
+
+    def test_deep_probe_acp_and_host_bridge_classification_and_cleanup(self) -> None:
+        probe_acp_script = Path(self._tmp.name) / "probe_acp_server.py"
+        probe_acp_script.write_text(
+            "import json, os, sys, time\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "mode = sys.argv[1]\n"
+            "pid_file = sys.argv[2]\n"
+            "with open(pid_file, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            "def send(obj):\n"
+            "    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s: continue\n"
+            "    msg = json.loads(s)\n"
+            "    m = msg.get('method')\n"
+            "    rid = msg.get('id')\n"
+            "    if m == 'session/set_config_option':\n"
+            "        raise RuntimeError('FORBIDDEN: session/set_config_option must NEVER be sent!')\n"
+            "    elif m == 'initialize':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}})\n"
+            "    elif m == 'session/new':\n"
+            "        send({\n"
+            "            'jsonrpc': '2.0', 'id': rid,\n"
+            "            'result': {\n"
+            "                'sessionId': 'probe_sess_1',\n"
+            "                'models': {'currentModelId': 'gemini-2.5-pro-mock'},\n"
+            "                'configOptions': [{'id': 'model', 'currentValue': 'gemini-2.5-pro-mock'}],\n"
+            "            },\n"
+            "        })\n"
+            "    elif m == 'session/prompt':\n"
+            "        if mode == 'ok':\n"
+            "            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'probe_sess_1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'OK'}}}})\n"
+            "            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})\n"
+            "            time.sleep(5)\n"
+            "        elif mode == 'rate_limit':\n"
+            "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': 429, 'message': '429 Too Many Requests: rate limit exceeded'}})\n"
+            "        elif mode == 'quota':\n"
+            "            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'insufficient_quota: billing limit reached'}})\n"
+            "    elif m == 'session/cancel':\n"
+            "        sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        # 1) OK + read-only model_id extraction + process cleanup
+        pid_ok = Path(self._tmp.name) / "probe_ok.pid"
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {
+                "acp_stdio": {
+                    "enabled": True,
+                    "argv": [sys.executable, "-u", str(probe_acp_script), "ok", str(pid_ok)],
+                }
+            },
+        )
+        reg = drivers.DriverRegistry(self.ws)
+        res_ok = reg.deep_probe("acp_stdio", timeout_sec=10.0)
+        self.assertTrue(res_ok["ok"], msg=str(res_ok))
+        self.assertEqual(res_ok["driver"], "acp_stdio")
+        self.assertEqual(res_ok["kind"], "ok")
+        self.assertEqual(res_ok["model_id"], "gemini-2.5-pro-mock")
+        self.assertGreaterEqual(res_ok["latency_ms"], 0)
+        self.assertFalse(drivers.is_pid_alive(int(pid_ok.read_text(encoding="utf-8"))))
+        # Passive model_id cached into roster
+        roster_acp = next(r for r in reg.get_worker_roster() if r["worker_id"] == "acp_stdio")
+        self.assertEqual(roster_acp["model_id"], "gemini-2.5-pro-mock")
+
+        # 2) 429 rate limit classification + cleanup
+        pid_rl = Path(self._tmp.name) / "probe_rl.pid"
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {
+                "acp_stdio": {
+                    "enabled": True,
+                    "argv": [sys.executable, "-u", str(probe_acp_script), "rate_limit", str(pid_rl)],
+                }
+            },
+        )
+        res_rl = reg.deep_probe("acp_stdio", timeout_sec=10.0)
+        self.assertFalse(res_rl["ok"])
+        self.assertEqual(res_rl["kind"], "rate_limited")
+        self.assertFalse(drivers.is_pid_alive(int(pid_rl.read_text(encoding="utf-8"))))
+
+        # 3) insufficient_quota classification
+        pid_q = Path(self._tmp.name) / "probe_q.pid"
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {
+                "acp_stdio": {
+                    "enabled": True,
+                    "argv": [sys.executable, "-u", str(probe_acp_script), "quota", str(pid_q)],
+                }
+            },
+        )
+        res_q = reg.deep_probe("acp_stdio", timeout_sec=10.0)
+        self.assertFalse(res_q["ok"])
+        self.assertEqual(res_q["kind"], "quota_exhausted")
+        self.assertFalse(drivers.is_pid_alive(int(pid_q.read_text(encoding="utf-8"))))
+
+        # 4) host_bridge 401 auth_failed & 200 ok
+        hb_mode = {"status": 401}
+
+        class _ProbeBridgeHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:  # noqa: ANN002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if hb_mode["status"] == 401:
+                    raw = b'{"error": "unauthorized"}'
+                    self.send_response(401)
+                else:
+                    result = {"tools": [{"name": "dsh_send_message"}]} if req.get("method") == "tools/list" else {}
+                    raw = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": result}).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeBridgeHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            disc_path = Path(self._tmp.name) / "hb_probe_disc.json"
+            drivers.atomic_write_json(
+                disc_path,
+                {
+                    "running": True,
+                    "pid": os.getpid(),
+                    "host": "127.0.0.1",
+                    "port": srv.server_address[1],
+                    "url": f"http://127.0.0.1:{srv.server_address[1]}/mcp",
+                    "token": "tok",
+                },
+            )
+            drivers.atomic_write_json(
+                self.ws / ".harness" / "worker_profile.json",
+                {"host_bridge": {"discovery_path": str(disc_path)}},
+            )
+            hb_401 = reg.deep_probe("host_bridge", timeout_sec=5.0)
+            self.assertFalse(hb_401["ok"])
+            self.assertEqual(hb_401["kind"], "auth_failed")
+
+            hb_mode["status"] = 200
+            hb_ok = reg.deep_probe("host_bridge", timeout_sec=5.0)
+            self.assertTrue(hb_ok["ok"])
+            self.assertEqual(hb_ok["kind"], "ok")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_on_driver_log_streaming_and_subscriber_exception_guard(self) -> None:
+        log_script = Path(self._tmp.name) / "stream_cli.py"
+        log_script.write_text(
+            "import sys\n"
+            "print('stdout line 1', flush=True)\n"
+            "print('stderr warning line', file=sys.stderr, flush=True)\n"
+            "print('===DIGEST===\\nStream test ok.\\n===END_DIGEST===', flush=True)\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {"spawn_cli": {"argv": [sys.executable, "-u", str(log_script)], "exit_grace_sec": 0.05}},
+        )
+
+        logs: list[tuple[str, int, str, str]] = []
+        done_ev = threading.Event()
+        events: list[dict] = []
+
+        def _noisy_logger(tag: str, rnd: int, stream: str, line: str) -> None:
+            logs.append((tag, rnd, stream, line))
+            raise RuntimeError("subscriber crash must be isolated!")
+
+        reg = drivers.DriverRegistry(
+            self.ws,
+            on_driver_event=lambda e: (events.append(e), done_ev.set()),
+            on_driver_log=_noisy_logger,
+        )
+        disp = reg.dispatch_task({"tag": "T-LOG-01", "round": 1}, "Stream check", driver_name="spawn_cli")
+        self.assertTrue(disp["ok"])
+        self.assertTrue(done_ev.wait(timeout=6.0))
+        self.assertEqual(events[-1]["status"], "done")
+        self.assertTrue(any(s == "stdout" and "stdout line 1" in ln for _, _, s, ln in logs))
+        self.assertTrue(any(s == "stderr" and "stderr warning line" in ln for _, _, s, ln in logs))
+
+        # Test set_log_callback with acp_stdio tool_call + text + model_id in event
+        acp_stream_script = Path(self._tmp.name) / "acp_stream.py"
+        acp_stream_script.write_text(
+            "import json, sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s: continue\n"
+            "    m = json.loads(s)\n"
+            "    meth, rid = m.get('method'), m.get('id')\n"
+            "    if meth == 'initialize': send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}})\n"
+            "    elif meth == 'session/new': send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s_log','models':{'currentModelId':'gemini-2.5-flash'}}})\n"
+            "    elif meth == 'session/prompt':\n"
+            "        print('acp stderr notice', file=sys.stderr, flush=True)\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s_log','update':{'sessionUpdate':'tool_call','title':'Read config.json','status':'in_progress'}}})\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s_log','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Working on it\\n===DIGEST===\\nACP log stream ok.\\n===END_DIGEST==='}}}})\n"
+            "        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {"acp_stdio": {"enabled": True, "argv": [sys.executable, "-u", str(acp_stream_script)]}},
+        )
+        acp_logs: list[tuple[str, int, str, str]] = []
+        acp_events: list[dict] = []
+        acp_done = threading.Event()
+        reg.set_log_callback(lambda t, r, s, ln: acp_logs.append((t, r, s, ln)))
+        reg.set_event_callback(lambda e: (acp_events.append(e), acp_done.set()))
+        disp2 = reg.dispatch_task({"tag": "T-LOG-02", "round": 3}, "ACP stream", driver_name="acp_stdio")
+        self.assertTrue(disp2["ok"])
+        self.assertEqual(disp2["model_id"], "gemini-2.5-flash")
+        self.assertTrue(acp_done.wait(timeout=6.0))
+        self.assertEqual(acp_events[-1]["status"], "done")
+        self.assertEqual(acp_events[-1]["model_id"], "gemini-2.5-flash")
+        self.assertTrue(any(s == "acp" and "[tool] Read config.json" in ln for _, _, s, ln in acp_logs))
+        self.assertTrue(any(s == "acp" and "Working on it" in ln for _, _, s, ln in acp_logs))
+        self.assertTrue(any(s == "stderr" and "acp stderr notice" in ln for _, _, s, ln in acp_logs))
+        deadline_l = time.monotonic() + 3.0
+        while reg._active_runs and time.monotonic() < deadline_l:
+            time.sleep(0.02)
+
+    def test_concurrent_two_tasks_simultaneously_under_distinct_tags(self) -> None:
+        barrier_dir = Path(self._tmp.name) / "barrier"
+        barrier_dir.mkdir(parents=True, exist_ok=True)
+        conc_acp_script = Path(self._tmp.name) / "conc_acp.py"
+        conc_acp_script.write_text(
+            "import json, os, pathlib, sys, time\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "bdir = pathlib.Path(sys.argv[1])\n"
+            "tag = os.environ['PC_HARNESS_TAG']\n"
+            "def send(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    s = raw.strip()\n"
+            "    if not s: continue\n"
+            "    m = json.loads(s)\n"
+            "    meth, rid = m.get('method'), m.get('id')\n"
+            "    if meth == 'initialize': send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}})\n"
+            "    elif meth == 'session/new': send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'sess_' + tag}})\n"
+            "    elif meth == 'session/prompt':\n"
+            "        (bdir / (tag + '.ready')).write_text('1', encoding='utf-8')\n"
+            "        deadline = time.monotonic() + 5.0\n"
+            "        while time.monotonic() < deadline:\n"
+            "            if (bdir / 'T-01.ready').exists() and (bdir / 'T-02.ready').exists():\n"
+            "                break\n"
+            "            time.sleep(0.02)\n"
+            "        both_seen = (bdir / 'T-01.ready').exists() and (bdir / 'T-02.ready').exists()\n"
+            "        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'sess_' + tag,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'===DIGEST===\\n{tag} parallel={both_seen}\\n===END_DIGEST==='}}}})\n"
+            "        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+        drivers.atomic_write_json(
+            self.ws / ".harness" / "worker_profile.json",
+            {
+                "acp_stdio": {
+                    "enabled": True,
+                    "argv": [sys.executable, "-u", str(conc_acp_script), str(barrier_dir)],
+                }
+            },
+        )
+        events_by_tag: dict[str, dict] = {}
+        ev_lock = threading.Lock()
+        all_done = threading.Event()
+
+        def _on_ev(e: dict) -> None:
+            with ev_lock:
+                events_by_tag[e["tag"]] = e
+                if "T-01" in events_by_tag and "T-02" in events_by_tag:
+                    all_done.set()
+
+        reg = drivers.DriverRegistry(self.ws, on_driver_event=_on_ev)
+        d1 = reg.dispatch_task({"tag": "T-01", "round": 1}, "Parallel 1", driver_name="acp_stdio")
+        d2 = reg.dispatch_task({"tag": "T-02", "round": 1}, "Parallel 2", driver_name="acp_stdio")
+        self.assertTrue(d1["ok"] and d2["ok"])
+        self.assertNotEqual(d1["pid"], d2["pid"])
+        self.assertEqual(d1["worker_session_id"], "sess_T-01")
+        self.assertEqual(d2["worker_session_id"], "sess_T-02")
+
+        self.assertTrue(all_done.wait(timeout=8.0), "Timed out waiting for concurrent T-01 and T-02")
+        self.assertEqual(events_by_tag["T-01"]["status"], "done")
+        self.assertEqual(events_by_tag["T-02"]["status"], "done")
+        self.assertIn("T-01 parallel=True", events_by_tag["T-01"]["digest"])
+        self.assertIn("T-02 parallel=True", events_by_tag["T-02"]["digest"])
+        deadline = time.monotonic() + 3.0
+        while reg._active_runs and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(reg._active_runs, {})
+
 
 if __name__ == "__main__":
     unittest.main()

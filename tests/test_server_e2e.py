@@ -457,6 +457,220 @@ class TestServerFullStackE2E(unittest.TestCase):
         self.assertNotIn("__PC_HARNESS_MCP_BASE_URL__", js)
         self.assertNotIn("__PC_HARNESS_MCP_TOKEN__", js)
 
+    def test_04_parallel_dag_batch_barrier_and_sibling_audit_e2e(self) -> None:
+        """Full HTTP + multi-process ACP parallel fan-out (T-P1 || T-P2 -> T-P3) with Batch Barrier & Sibling Audit."""
+        (self.ws / "mod_a.py").write_text("A = 0\n", encoding="utf-8")
+        (self.ws / "mod_b.py").write_text("B = 0\n", encoding="utf-8")
+        (self.ws / "mod_c.py").write_text("C = 0\n", encoding="utf-8")
+
+        barrier_dir = Path(self.tmp.name) / "dag_barrier"
+        barrier_dir.mkdir(parents=True, exist_ok=True)
+        dag_acp = Path(self.tmp.name) / "dag_acp_worker.py"
+        dag_acp.write_text(
+            "import json, os, pathlib, sys, time\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "ws = pathlib.Path(os.getcwd())\n"
+            "bdir = pathlib.Path(sys.argv[1])\n"
+            "tag = os.environ.get('PC_HARNESS_TAG', '')\n"
+            "def send(o): sys.stdout.write(json.dumps(o, ensure_ascii=False) + '\\n'); sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    s = line.strip()\n"
+            "    if not s: continue\n"
+            "    msg = json.loads(s)\n"
+            "    rid, method = msg.get('id'), msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}})\n"
+            "    elif method == 'session/new':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's_' + (tag or 'probe'), 'models': {'currentModelId': 'hydrogen-e2e'}}})\n"
+            "    elif method == 'session/prompt':\n"
+            "        if not tag:\n"
+            "            digest = 'OK'\n"
+            "        elif tag in ('T-P1', 'T-P2'):\n"
+            "            (bdir / f'{tag}.in').write_text('1', encoding='utf-8')\n"
+            "            dl = time.monotonic() + 5.0\n"
+            "            while time.monotonic() < dl:\n"
+            "                if (bdir / 'T-P1.in').exists() and (bdir / 'T-P2.in').exists(): break\n"
+            "                time.sleep(0.02)\n"
+            "            target_file = 'mod_a.py' if tag == 'T-P1' else 'mod_b.py'\n"
+            "            val = 'A = 10\\n' if tag == 'T-P1' else 'B = 20\\n'\n"
+            "            (ws / target_file).write_text(val, encoding='utf-8')\n"
+            "            digest = f'===DIGEST===\\n{tag} updated {target_file} in parallel.\\n===END_DIGEST==='\n"
+            "        else:\n"
+            "            a_txt = (ws / 'mod_a.py').read_text(encoding='utf-8').strip()\n"
+            "            b_txt = (ws / 'mod_b.py').read_text(encoding='utf-8').strip()\n"
+            "            (ws / 'mod_c.py').write_text(f'# combined {a_txt} & {b_txt}\\nC = 30\\n', encoding='utf-8')\n"
+            "            digest = '===DIGEST===\\nT-P3 verified A=10 & B=20 and wrote mod_c.py.\\n===END_DIGEST==='\n"
+            "        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's_' + (tag or 'probe'), 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': digest}}}})\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})\n"
+            "        break\n",
+            encoding="utf-8",
+        )
+
+        prof_dir = self.ws / ".harness"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        (prof_dir / "worker_profile.json").write_text(
+            json.dumps(
+                {
+                    "preferred_driver": "acp_stdio",
+                    "drivers": {
+                        "acp_stdio": {
+                            "enabled": True,
+                            "concurrency": 3,
+                            "argv": [sys.executable, "-u", str(dag_acp), str(barrier_dir)],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        _http_json(
+            "POST",
+            f"{self.base_url}/bridge/session",
+            token=self.token,
+            body={"tab_id": "tab_dag", "conversation_id": "c_dag_99", "url": "https://gemini.google.com/app/c_dag_99"},
+        )
+
+        # Verify on-demand deep_probe via harness_bootstrap
+        boot_dp = _mcp_call(
+            self.base_url,
+            self.token,
+            "harness_bootstrap",
+            {"force_refresh": True, "deep_probe": True, "deep_probe_driver": "acp_stdio"},
+        )
+        self.assertTrue(boot_dp["ok"])
+        self.assertIn("worker_roster", boot_dp)
+        self.assertIn("deep_probe_result", boot_dp)
+        self.assertEqual(boot_dp["deep_probe_result"]["model_id"], "hydrogen-e2e")
+
+        # Dispatch 3-task DAG in one batch: T-P1 || T-P2 -> T-P3
+        batch_res = _mcp_call(
+            self.base_url,
+            self.token,
+            "harness_dispatch_batch",
+            {
+                "batch_id": "B-E2E-01",
+                "tasks": [
+                    {"tag": "T-P1", "title": "Build mod_a", "objective": "Set A=10", "scope_files": ["mod_a.py"]},
+                    {"tag": "T-P2", "title": "Build mod_b", "objective": "Set B=20", "scope_files": ["mod_b.py"]},
+                    {
+                        "tag": "T-P3",
+                        "title": "Integrate mod_c",
+                        "objective": "Combine A and B into C=30",
+                        "scope_files": ["mod_c.py"],
+                        "depends_on": ["T-P1", "T-P2"],
+                    },
+                ],
+            },
+        )
+        self.assertTrue(batch_res["ok"], batch_res)
+        self.assertEqual(set(batch_res["launched_tags"]), {"T-P1", "T-P2"})
+        self.assertEqual(batch_res["waiting_tags"], ["T-P3"])
+
+        # Poll bridge until the SINGLE consolidated batch barrier wakeup arrives
+        collected_wakeups = []
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            _, poll_res = _http_json(
+                "GET",
+                f"{self.base_url}/bridge/tasks?tab_id=tab_dag&conversation_id=c_dag_99",
+                token=self.token,
+            )
+            if poll_res.get("tasks"):
+                collected_wakeups.extend(poll_res["tasks"])
+                break
+            time.sleep(0.12)
+
+        self.assertEqual(len(collected_wakeups), 1, f"Expected exactly 1 barrier wakeup, got {collected_wakeups}")
+        wake_prompt = collected_wakeups[0]["prompt"]
+        self.assertIn("B-E2E-01", wake_prompt)
+        self.assertIn("T-P1", wake_prompt)
+        self.assertIn("T-P2", wake_prompt)
+        self.assertIn("T-P3", wake_prompt)
+
+        # Batch audit: verify sibling-scope exemption ensures ZERO false-positive scope_violation across all 3 tasks!
+        aud = _mcp_call(self.base_url, self.token, "harness_audit", {"batch_id": "B-E2E-01"})
+        self.assertTrue(aud["ok"], aud)
+        self.assertEqual(aud["batch_summary"]["total"], 3)
+        self.assertEqual(aud["batch_summary"]["scope_violation_tags"], [])
+        self.assertIn("C = 30", (self.ws / "mod_c.py").read_text(encoding="utf-8"))
+
+        # Batch-wide approve closes all 3 tasks cleanly
+        res_all = _mcp_call(
+            self.base_url,
+            self.token,
+            "harness_resolve",
+            {"batch_id": "B-E2E-01", "decision": "approve"},
+        )
+        self.assertTrue(res_all["ok"], res_all)
+        self.assertEqual(len(res_all["tasks"]), 3)
+
+    def test_05_first_run_workspace_wizard_and_unified_userscript_e2e(self) -> None:
+        """Verify Web2Pc-harness first-run workspace copy, token issuance, and unified userscript route."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="w2p_wizard_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            src_cfg = tmp_root / "src_cfg" / "config.json"
+            src_cfg.parent.mkdir(parents=True, exist_ok=True)
+            src_cfg.write_text('{"auth": {"enabled": true, "token": ""}, "workspace": {"initialized": false}}\n', encoding="utf-8")
+
+            # Cancelling outside Web2Pc-harness subdir must abort without creating files
+            with self.assertRaises(server.WorkspaceSelectionCancelled):
+                server.ensure_first_run_workspace(
+                    src_cfg,
+                    requested_workspace=None,
+                    interactive=False,
+                    use_gui=False,
+                    allow_gui=False,
+                    source_root=src_cfg.parent,
+                )
+
+            target_ws = tmp_root / "clean_workspace"
+            init_res = server.ensure_first_run_workspace(
+                src_cfg,
+                requested_workspace=str(target_ws),
+                interactive=False,
+                use_gui=False,
+                allow_gui=False,
+                source_root=HERE,
+            )
+            self.assertTrue(init_res["initialized_now"])
+            runtime_dir = target_ws / "Web2Pc-harness"
+            self.assertTrue((runtime_dir / "server.py").is_file())
+            self.assertTrue((runtime_dir / "userscript" / "gemini-local-mcp-bridge.user.js").is_file())
+            self.assertFalse((target_ws / "server.py").exists())
+
+            tok_res = server.issue_local_token(src_cfg, rotate=False)
+            self.assertTrue(tok_res["issued"])
+            self.assertTrue(tok_res["token"].startswith("pch_"))
+            synced_cfg = json.loads((runtime_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(synced_cfg["auth"]["token"], tok_res["token"])
+            self.assertEqual(Path(synced_cfg["workspace"]["default_dir"]).resolve(), target_ws.resolve())
+
+        # Unified userscript route & public URL check endpoint
+        req = urllib.request.Request(
+            f"{self.base_url}/bridge/gemini-local-mcp-bridge.user.js?token={self.token}",
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            js_txt = resp.read().decode("utf-8")
+        self.assertIn("@name         Gemini Local MCP Bridge", js_txt)
+        self.assertIn("https://github.com/recomvery566j/Gemini-Windows-Mcp", js_txt)
+        self.assertIn("https://github.com/recomvery566j/web2pc-harness", js_txt)
+        self.assertIn(self.token, js_txt)
+        self.assertNotIn(".innerHTML", js_txt)
+
+        code_chk, chk_body = _http_json(
+            "POST",
+            f"{self.base_url}/bridge/check_public_url",
+            body={"public_base_url": "http://127.0.0.1:15673", "save": False},
+            token=self.token,
+        )
+        self.assertEqual(code_chk, 200)
+        self.assertEqual(chk_body["check"]["status"], "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

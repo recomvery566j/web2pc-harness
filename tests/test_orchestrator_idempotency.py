@@ -148,15 +148,16 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self._tmp.cleanup()
 
     # ------------------------------------------------------------------
-    # Test 1: 8-Tool Surface Integrity & Config Validation
+    # Test 1: 9-Tool Surface Integrity & Config Validation
     # ------------------------------------------------------------------
 
-    def test_01_eight_tools_surface_strictly_no_write_or_exec(self) -> None:
+    def test_01_nine_tools_surface_strictly_no_write_or_exec(self) -> None:
         tools = self.orch.list_tools()
         names = [t["name"] for t in tools]
         expected = [
             "harness_bootstrap",
             "harness_dispatch",
+            "harness_dispatch_batch",
             "harness_audit",
             "harness_resolve",
             "list_dir",
@@ -164,7 +165,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
             "grep_search",
             "read_file",
         ]
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 9)
         self.assertEqual(names, expected)
 
         forbidden = {
@@ -198,10 +199,10 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self.assertTrue(str(disk_cfg["auth"]["token"]).strip())
 
     # ------------------------------------------------------------------
-    # Test 2: harness_dispatch Idempotency Lock & Single Active Task Mutex
+    # Test 2: harness_dispatch Idempotency Lock, Scope Conflict & Parallel Disjoint Dispatch
     # ------------------------------------------------------------------
 
-    def test_02_dispatch_idempotency_and_single_task_mutex(self) -> None:
+    def test_02_dispatch_idempotency_and_disjoint_parallel_scope_lock(self) -> None:
         self.bridge.register_session({"tab_id": "tab_1", "conversation_id": "cid_alpha", "focused": True})
 
         r1 = self.orch.harness_dispatch(
@@ -214,7 +215,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self.assertFalse(r1["idempotent_replay"])
         tag1 = r1["tag"]
         self.assertEqual(len(self.fake_drivers.dispatch_calls), 1)
-        self.assertTrue((self.ws / ".harness" / "tasks" / "02_running" / f"{tag1}.json").is_file())
+        self.assertEqual(self.orch.store.get_task(tag1)["status"], "running")
 
         # Explicit idempotency_key replay -> never spawns 2nd worker
         r1_replay_key = self.orch.harness_dispatch(
@@ -238,16 +239,31 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self.assertEqual(r1_replay_spec["tag"], tag1)
         self.assertEqual(len(self.fake_drivers.dispatch_calls), 1)
 
-        # Different task while tag1 is still active -> blocked by single-task mutex
-        r2_blocked = self.orch.harness_dispatch(
+        # Overlapping scope_files while tag1 is unclosed -> blocked with scope_conflict
+        r_conflict = self.orch.harness_dispatch(
+            title="Modify parser in parallel",
+            objective="Try to touch overlapping file",
+            scope_files=["parser.py"],
+        )
+        self.assertFalse(r_conflict["ok"])
+        self.assertEqual(r_conflict["error"], "scope_conflict")
+        self.assertEqual(r_conflict["conflicting_tag"], tag1)
+        self.assertTrue(r_conflict["conflicts"])
+        self.assertEqual(len(self.fake_drivers.dispatch_calls), 1)
+
+        # Disjoint scope_files while tag1 is running -> allowed to run concurrently!
+        r2_parallel = self.orch.harness_dispatch(
             title="Unrelated second feature",
-            objective="Try to run concurrently",
+            objective="Run concurrently on disjoint file",
             scope_files=["other.py"],
         )
-        self.assertFalse(r2_blocked["ok"])
-        self.assertEqual(r2_blocked["error"], "active_task_mutex")
-        self.assertEqual(r2_blocked["active_tag"], tag1)
-        self.assertEqual(len(self.fake_drivers.dispatch_calls), 1)
+        self.assertTrue(r2_parallel["ok"], r2_parallel)
+        self.assertFalse(r2_parallel["idempotent_replay"])
+        tag2 = r2_parallel["tag"]
+        self.assertNotEqual(tag2, tag1)
+        self.assertEqual(self.orch.store.get_task(tag1)["status"], "running")
+        self.assertEqual(self.orch.store.get_task(tag2)["status"], "running")
+        self.assertEqual(len(self.fake_drivers.dispatch_calls), 2)
 
     # ------------------------------------------------------------------
     # Test 3: awaiting_approval -> answer -> done Flow & Wakeup Deduplication
@@ -272,8 +288,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self.assertTrue(ask1["ok"])
         self.assertFalse(ask1["deduped"])
         self.assertTrue(ask1["woke_web"])
-        self.assertTrue((self.ws / ".harness" / "tasks" / "03_awaiting_approval" / f"{tag}.json").is_file())
-        self.assertFalse((self.ws / ".harness" / "tasks" / "02_running" / f"{tag}.json").is_file())
+        self.assertEqual(self.orch.store.get_task(tag)["status"], "awaiting_approval")
 
         # Duplicate awaiting_approval report before answer -> deduped!
         ask_dup = self.orch.worker_ask({
@@ -299,8 +314,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         res_ans = self.orch.harness_resolve(tag=tag, decision="answer", answer="yes, proceed")
         self.assertTrue(res_ans["ok"])
         self.assertEqual(res_ans["status"], "running")
-        self.assertTrue((self.ws / ".harness" / "tasks" / "02_running" / f"{tag}.json").is_file())
-        self.assertFalse((self.ws / ".harness" / "tasks" / "03_awaiting_approval" / f"{tag}.json").is_file())
+        self.assertEqual(self.orch.store.get_task(tag)["status"], "running")
 
         ans_after = self.orch.worker_get_answer(tag, 1)
         self.assertTrue(ans_after["answered"])
@@ -321,7 +335,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         self.assertFalse(rep_done["deduped"])
         self.assertTrue(rep_done["woke_web"])
         self.assertEqual(rep_done["task_status"], "done")
-        self.assertTrue((self.ws / ".harness" / "tasks" / "04_done" / f"{tag}.json").is_file())
+        self.assertEqual(self.orch.store.get_task(tag)["status"], "done")
 
         # Step D: Process exit hook also reports (tag, 1, "done") AND "exited_without_report" -> BOTH deduped!
         rep_dup_done = self.orch.on_driver_event({
@@ -561,12 +575,12 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
                 conn.close()
 
         try:
-            # 1. /healthz is public and lists the 8 tools
+            # 1. /healthz is public and lists the 9 tools
             st, _, raw = http_req("GET", "/healthz")
             self.assertEqual(st, 200)
             health = json.loads(raw.decode("utf-8"))
             self.assertTrue(health["ok"])
-            self.assertEqual(len(health["tools"]), 8)
+            self.assertEqual(len(health["tools"]), 9)
 
             # 2. OAuth metadata + dynamic registration + PKCE S256 authorize & token flow
             st, _, raw = http_req("GET", "/.well-known/oauth-authorization-server")
@@ -675,7 +689,7 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             mcp_tools = json.loads(raw.decode("utf-8"))["result"]["tools"]
-            self.assertEqual(len(mcp_tools), 8)
+            self.assertEqual(len(mcp_tools), 9)
 
             # OAuth token MUST be rejected (403) on /bridge/* and /worker/*
             st_b, _, _ = http_req("GET", "/bridge/status", headers={"Authorization": f"Bearer {oauth_token}"})
@@ -783,6 +797,211 @@ class TestOrchestratorAndProtocol(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    # ------------------------------------------------------------------
+    # Test 8: Batch Parallel DAG Dispatch & Batch Barrier Wakeup
+    # ------------------------------------------------------------------
+
+    def test_08_batch_parallel_dag_and_barrier_wakeup(self) -> None:
+        self.bridge.register_session({"tab_id": "tab_batch", "conversation_id": "cid_batch", "focused": True})
+        (self.ws / "a.py").write_text("A = 0\n", encoding="utf-8")
+        (self.ws / "b.py").write_text("B = 0\n", encoding="utf-8")
+        (self.ws / "c.py").write_text("C = 0\n", encoding="utf-8")
+
+        # Overlapping batch without dependency must be rejected atomically before creating any task
+        bad_batch = self.orch.harness_dispatch_batch(
+            tasks=[
+                {"tag": "T-BAD-1", "title": "A1", "objective": "Edit a.py", "scope_files": ["a.py"]},
+                {"tag": "T-BAD-2", "title": "A2", "objective": "Also edit a.py", "scope_files": ["a.py"]},
+            ]
+        )
+        self.assertFalse(bad_batch["ok"])
+        self.assertEqual(bad_batch["error"], "scope_conflict")
+        self.assertIsNone(self.orch.store.get_task("T-BAD-1"))
+
+        # Valid DAG batch: T-01 (a.py), T-02 (b.py), T-03 (c.py, depends_on=[T-01, T-02])
+        res = self.orch.harness_dispatch_batch(
+            batch_id="B-TEST-08",
+            tasks=[
+                {"tag": "T-01", "title": "Task A", "objective": "Update a.py", "scope_files": ["a.py"]},
+                {"tag": "T-02", "title": "Task B", "objective": "Update b.py", "scope_files": ["b.py"]},
+                {
+                    "tag": "T-03",
+                    "title": "Task C",
+                    "objective": "Integrate a & b into c.py",
+                    "scope_files": ["c.py"],
+                    "depends_on": ["T-01", "T-02"],
+                },
+            ],
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["batch_id"], "B-TEST-08")
+        self.assertEqual(set(res["launched_tags"]), {"T-01", "T-02"})
+        self.assertEqual(res["waiting_tags"], ["T-03"])
+        self.assertEqual(self.orch.store.get_task("T-01")["status"], "running")
+        self.assertEqual(self.orch.store.get_task("T-02")["status"], "running")
+        self.assertEqual(self.orch.store.get_task("T-03")["status"], "waiting_deps")
+        self.assertEqual(len(self.fake_drivers.dispatch_calls), 2)
+
+        # Bootstrap reports worker_roster & active_tasks accurately
+        boot = self.orch.harness_bootstrap()
+        self.assertTrue(boot["ok"])
+        self.assertIn("worker_roster", boot)
+        self.assertEqual(len(boot["active_tasks"]), 3)
+        self.assertEqual(boot["active_harness"]["batch_id"], "B-TEST-08")
+        self.assertEqual(boot["active_harness"]["total_in_batch"], 3)
+        self.assertEqual(boot["active_harness"]["active_count"], 3)
+
+        # T-01 finishes -> barrier holds wakeup (T-02 still running, T-03 waiting_deps)
+        (self.ws / "a.py").write_text("A = 1\n", encoding="utf-8")
+        rep1 = self.orch.worker_report({
+            "tag": "T-01",
+            "round": 1,
+            "status": "done",
+            "digest": "Updated a.py",
+            "verify_exit_code": 0,
+        })
+        self.assertTrue(rep1["ok"])
+        self.assertFalse(rep1["woke_web"])
+        self.assertTrue(rep1["held_by_batch_barrier"])
+        self.assertEqual(self.orch.store.get_task("T-03")["status"], "waiting_deps")
+        self.assertEqual(self.bridge.poll_tasks("tab_batch", "cid_batch")["tasks"], [])
+
+        # T-02 finishes -> T-03 automatically snapshots & launches, barrier STILL holds wakeup!
+        (self.ws / "b.py").write_text("B = 2\n", encoding="utf-8")
+        rep2 = self.orch.worker_report({
+            "tag": "T-02",
+            "round": 1,
+            "status": "done",
+            "digest": "Updated b.py",
+            "verify_exit_code": 0,
+        })
+        self.assertTrue(rep2["ok"])
+        self.assertFalse(rep2["woke_web"])
+        self.assertTrue(rep2["held_by_batch_barrier"])
+        self.assertEqual(self.orch.store.get_task("T-03")["status"], "running")
+        self.assertEqual(len(self.fake_drivers.dispatch_calls), 3)
+        self.assertEqual(self.bridge.poll_tasks("tab_batch", "cid_batch")["tasks"], [])
+
+        # T-03 finishes -> all settled! Barrier fires ONE consolidated browser wakeup!
+        (self.ws / "c.py").write_text("C = 3\n", encoding="utf-8")
+        rep3 = self.orch.worker_report({
+            "tag": "T-03",
+            "round": 1,
+            "status": "done",
+            "digest": "Integrated c.py",
+            "verify_exit_code": 0,
+        })
+        self.assertTrue(rep3["ok"])
+        self.assertTrue(rep3["woke_web"])
+        self.assertFalse(rep3["held_by_batch_barrier"])
+
+        poll = self.bridge.poll_tasks("tab_batch", "cid_batch")
+        self.assertEqual(len(poll["tasks"]), 1)
+        wake_prompt = poll["tasks"][0]["prompt"]
+        self.assertIn("batch: B-TEST-08", wake_prompt)
+        self.assertIn("T-01", wake_prompt)
+        self.assertIn("T-02", wake_prompt)
+        self.assertIn("T-03", wake_prompt)
+
+    # ------------------------------------------------------------------
+    # Test 9: DAG Dependency Failure Cascade (`skipped_dep_failed`)
+    # ------------------------------------------------------------------
+
+    def test_09_dag_dependency_failure_cascade(self) -> None:
+        self.bridge.register_session({"tab_id": "tab_fail", "conversation_id": "cid_fail", "focused": True})
+
+        res = self.orch.harness_dispatch_batch(
+            batch_id="B-FAIL-09",
+            tasks=[
+                {"id": "step1", "tag": "T-F01", "title": "Step 1", "objective": "Build core", "scope_files": ["a.py"]},
+                {
+                    "id": "step2",
+                    "tag": "T-F02",
+                    "title": "Step 2",
+                    "objective": "Use core",
+                    "scope_files": ["b.py"],
+                    "depends_on": ["step1"],
+                },
+            ],
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.orch.store.get_task("T-F01")["status"], "running")
+        self.assertEqual(self.orch.store.get_task("T-F02")["status"], "waiting_deps")
+
+        # T-F01 fails -> T-F02 cascades to skipped_dep_failed and batch barrier wakes web immediately!
+        rep = self.orch.worker_report({
+            "tag": "T-F01",
+            "round": 1,
+            "status": "failed",
+            "digest": "Syntax error in core",
+            "verify_exit_code": 1,
+        })
+        self.assertTrue(rep["ok"])
+        self.assertTrue(rep["woke_web"])
+        self.assertFalse(rep["held_by_batch_barrier"])
+        self.assertEqual(self.orch.store.get_task("T-F01")["status"], "failed")
+        self.assertEqual(self.orch.store.get_task("T-F02")["status"], "skipped_dep_failed")
+        self.assertEqual(len(self.fake_drivers.dispatch_calls), 1)
+
+        poll = self.bridge.poll_tasks("tab_fail", "cid_fail")
+        self.assertEqual(len(poll["tasks"]), 1)
+        self.assertIn("T-F01", poll["tasks"][0]["prompt"])
+        self.assertIn("T-F02", poll["tasks"][0]["prompt"])
+        self.assertIn("skipped_dep_failed", poll["tasks"][0]["prompt"])
+
+    # ------------------------------------------------------------------
+    # Test 10: Concurrent Sibling-Scope Audit Exemption & Safe Rollback
+    # ------------------------------------------------------------------
+
+    def test_10_concurrent_sibling_scope_audit_and_safe_rollback(self) -> None:
+        self.bridge.register_session({"tab_id": "tab_sib", "conversation_id": "cid_sib", "focused": True})
+        (self.ws / "a.py").write_bytes(b"A = 'orig'\r\n")
+        (self.ws / "b.py").write_bytes(b"B = 'orig'\r\n")
+
+        res = self.orch.harness_dispatch_batch(
+            batch_id="B-SIB-10",
+            tasks=[
+                {"tag": "T-S01", "title": "Edit A", "objective": "Update a.py", "scope_files": ["a.py"]},
+                {"tag": "T-S02", "title": "Edit B", "objective": "Update b.py", "scope_files": ["b.py"]},
+            ],
+        )
+        self.assertTrue(res["ok"], res)
+
+        # Both workers modify their respective scoped files, plus T-S01 creates rogue.txt
+        (self.ws / "a.py").write_bytes(b"A = 'modified_by_T1'\r\n")
+        (self.ws / "b.py").write_bytes(b"B = 'modified_by_T2'\r\n")
+        (self.ws / "rogue.txt").write_text("unauthorized edit\n", encoding="utf-8")
+
+        self.orch.worker_report({"tag": "T-S01", "round": 1, "status": "done", "digest": "Done A"})
+        self.orch.worker_report({"tag": "T-S02", "round": 1, "status": "done", "digest": "Done B"})
+
+        # Audit T-S01: b.py MUST be exempted into sibling_scoped_files; ONLY rogue.txt flagged!
+        audit1 = self.orch.harness_audit(tag="T-S01")
+        self.assertTrue(audit1["ok"])
+        self.assertTrue(audit1["scope_violation"])
+        self.assertEqual(audit1["out_of_scope_files"], ["rogue.txt"])
+        self.assertEqual(audit1["sibling_scoped_files"], ["b.py"])
+        self.assertEqual(audit1["objective_diff"]["changed_files"], ["a.py", "rogue.txt"])
+        self.assertNotIn("b.py", audit1["objective_diff"]["changed_files"])
+
+        # Abort T-S01 with rollback=True: restores a.py & deletes rogue.txt, while keeping b.py intact!
+        ab1 = self.orch.harness_resolve(tag="T-S01", decision="abort", rollback=True)
+        self.assertTrue(ab1["ok"], ab1)
+        self.assertEqual((self.ws / "a.py").read_bytes(), b"A = 'orig'\r\n")
+        self.assertFalse((self.ws / "rogue.txt").exists())
+        self.assertEqual((self.ws / "b.py").read_bytes(), b"B = 'modified_by_T2'\r\n")
+        self.assertIn("b.py", ab1["rollback_detail"]["skipped_sibling_files"])
+
+        # Batch audit confirms T-S02 is clean after T-S01 rollback
+        batch_audit = self.orch.harness_audit(batch_id="B-SIB-10")
+        self.assertTrue(batch_audit["ok"])
+        self.assertEqual(batch_audit["batch_summary"]["scope_violation_tags"], [])
+
+        # Approve T-S02 cleanly
+        app2 = self.orch.harness_resolve(tag="T-S02", decision="approve")
+        self.assertTrue(app2["ok"])
+        self.assertEqual(app2["resolution"], "approved")
 
 
 if __name__ == "__main__":
