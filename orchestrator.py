@@ -1020,7 +1020,7 @@ class HarnessOrchestrator:
         self._wake_dedupe_keys: set[tuple[str, int, str]] = set()
         self._answers: dict[tuple[str, int], str] = {}
         self._log_sizes: dict[tuple[str, int], int] = {}
-        self._hydrate_existing_state()
+        self._hydrate_existing_state(reconcile_orphans=True)
 
         self._closed = False
         self._monitor_thread: threading.Thread | None = None
@@ -1119,13 +1119,39 @@ class HarnessOrchestrator:
         secrets = [self.local_token] if self.local_token else ()
         return sanitize_sensitive_values(payload, extra_secrets=secrets)
 
-    def _hydrate_existing_state(self) -> None:
+    def _hydrate_existing_state(self, *, reconcile_orphans: bool = False) -> None:
         with self.lock:
             self._idempotency_records.clear()
             self._wake_dedupe_keys.clear()
             self._answers.clear()
+            now = time.time()
             for task in self.store.list_tasks(limit=1000):
                 tag = str(task.get("tag") or "")
+                if reconcile_orphans and str(task.get("status") or "") == "running" and tag:
+                    cur_round = int(task.get("round") or 1)
+                    wb = task.setdefault("worker_binding", {})
+                    wb["reconciled_on_startup"] = True
+                    wb["reconciled_at"] = now
+                    task["status"] = "failed"
+                    task["updated_at"] = now
+                    task["latest_report"] = {
+                        "round": cur_round,
+                        "status": "failed",
+                        "driver": wb.get("driver") or task.get("driver") or "unknown",
+                        "digest": (
+                            "服务端重启对账（server_restarted_reconcile）：检测到上次运行残留的 running 工单已失去进程管控，"
+                            "已立即转为 failed 并释放并发槽位；请调用 harness_audit 检查已落盘改动后决定 rework 或 abort。"
+                        ),
+                        "reported_at": now,
+                    }
+                    self._save_task_locked(task)
+                    self._append_event_locked(
+                        "startup_reconcile_orphan",
+                        tag,
+                        cur_round,
+                        previous_status="running",
+                        driver=wb.get("driver") or task.get("driver") or "unknown",
+                    )
                 idem = str(task.get("idempotency_key") or "").strip()
                 if idem and tag:
                     self._idempotency_records[f"dispatch:{idem}"] = {"tag": tag, "round": int(task.get("round") or 1)}
@@ -1139,6 +1165,33 @@ class HarnessOrchestrator:
                 last_ans = task.get("last_interaction_answer")
                 if isinstance(last_ans, dict) and last_ans.get("answer") is not None:
                     self._answers[(tag, int(last_ans.get("round") or 1))] = str(last_ans["answer"])
+
+    def _validate_scope_files_boundary(self, scope_files: list[str]) -> str | None:
+        """Hard-block workspace-escaping paths and sensitive internal directories (.git / .harness)."""
+        forbidden_roots = frozenset({".git", ".harness"})
+        ws_norm = os.path.normcase(str(self.workspace.resolve(strict=False)))
+        for raw in scope_files:
+            entry = str(raw or "").strip()
+            if not entry:
+                continue
+            posix = entry.replace("\\", "/")
+            if posix.startswith("/") or re.match(r"^[a-zA-Z]:", posix):
+                return f"scope_files 禁止使用绝对路径：{entry!r}"
+            parts = [p for p in posix.split("/") if p and p != "."]
+            if not parts:
+                continue
+            if any(p == ".." for p in parts):
+                return f"scope_files 禁止包含越界路径段 '..'：{entry!r}"
+            if parts[0].lower() in forbidden_roots:
+                return f"scope_files 禁止指向受保护目录 {parts[0]!r}：{entry!r}"
+            if not any(ch in posix for ch in "*?["):
+                resolved = os.path.normcase(str((self.workspace / posix).resolve(strict=False)))
+                try:
+                    if os.path.commonpath([resolved, ws_norm]) != ws_norm:
+                        return f"scope_files 路径逃逸出当前工作区：{entry!r}"
+                except ValueError:
+                    return f"scope_files 路径逃逸出当前工作区：{entry!r}"
+        return None
 
     def _append_event_locked(self, event_name: str, tag: str, round_num: int, **detail: Any) -> None:
         rec = {
@@ -2096,6 +2149,9 @@ class HarnessOrchestrator:
             return {"ok": False, "error": "invalid_arguments", "message": "title and objective are required"}
 
         clean_scope = [str(s).strip() for s in (scope_files or ()) if str(s).strip()]
+        scope_err = self._validate_scope_files_boundary(clean_scope)
+        if scope_err:
+            return {"ok": False, "error": "invalid_scope_files", "message": scope_err}
         clean_constraints = [str(c).strip() for c in (constraints or ()) if str(c).strip()]
         clean_deps = [str(d).strip() for d in (depends_on or ()) if str(d).strip()]
         clean_verify = str(verify_cmd or "").strip()
@@ -2433,6 +2489,14 @@ class HarnessOrchestrator:
                         resolved_deps.append(resolved)
                 entry["depends_on"] = resolved_deps
                 entry["scope_files"] = [str(s).strip() for s in (raw.get("scope_files") or ()) if str(s).strip()]
+                scope_err = self._validate_scope_files_boundary(entry["scope_files"])
+                if scope_err:
+                    return {
+                        "ok": False,
+                        "error": "invalid_scope_files",
+                        "task_tag": a_tag,
+                        "message": f"Task {a_tag}: {scope_err}",
+                    }
                 candidate_deps[a_tag] = resolved_deps
                 candidate_scopes[a_tag] = entry["scope_files"]
 

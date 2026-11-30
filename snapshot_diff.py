@@ -107,12 +107,37 @@ def _snapshot_dir(ws_root: Path, tag: str, round_num: int) -> Path:
     return snap
 
 
-def _normalize_extra_ignore_dirs(extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None) -> list[str]:
-    if not extra_ignore_dirs:
+def _self_runtime_rel_dir(ws_root: Path, runtime_dir: Path | None = None) -> str | None:
+    """Return POSIX relative path of the harness runtime directory when strictly inside `ws_root`."""
+    if os.environ.get("PC_HARNESS_INCLUDE_SELF_DIR", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    rt = (runtime_dir or Path(__file__).resolve().parent).resolve(strict=False)
+    ws = ws_root.resolve(strict=False)
+    if not _is_strictly_under_dir(rt, ws):
+        return None
+    try:
+        rel = rt.relative_to(ws).as_posix().strip("/")
+    except ValueError:
+        return None
+    return rel or None
+
+
+def _normalize_extra_ignore_dirs(
+    extra_ignore_dirs: list[str] | set[str] | tuple[str, ...] | None,
+    *,
+    ws_root: Path | None = None,
+    exclude_self_dir: bool = True,
+) -> list[str]:
+    items: list[str] = list(extra_ignore_dirs or ())
+    if exclude_self_dir and ws_root is not None:
+        self_rel = _self_runtime_rel_dir(ws_root)
+        if self_rel:
+            items.append(self_rel)
+    if not items:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for raw in extra_ignore_dirs:
+    for raw in items:
         s = str(raw or "").strip().replace("\\", "/").strip("/")
         if not s or s in (".", ".."):
             continue
@@ -677,7 +702,7 @@ def capture_baseline(
 
     safe_tag, r_num = _validate_tag_and_round(tag, round_num)
     max_bytes = max(0, int(max_backup_bytes))
-    extra_patterns = _normalize_extra_ignore_dirs(extra_ignore_dirs)
+    extra_patterns = _normalize_extra_ignore_dirs(extra_ignore_dirs, ws_root=ws_root)
 
     snap_dir = _snapshot_dir(ws_root, safe_tag, r_num)
     files_dir = snap_dir / "files"
@@ -912,7 +937,7 @@ def compute_audit_diff(
     merged_extra = list(manifest.get("extra_ignore_dirs") or ())
     if extra_ignore_dirs:
         merged_extra.extend(extra_ignore_dirs)
-    extra_patterns = _normalize_extra_ignore_dirs(merged_extra)
+    extra_patterns = _normalize_extra_ignore_dirs(merged_extra, ws_root=ws_root)
     baseline_files: dict[str, dict[str, Any]] = {
         rel: meta
         for rel, meta in raw_baseline_files.items()
@@ -1137,7 +1162,7 @@ def rollback_to_baseline(
     merged_extra = list(manifest.get("extra_ignore_dirs") or ())
     if extra_ignore_dirs:
         merged_extra.extend(extra_ignore_dirs)
-    extra_patterns = _normalize_extra_ignore_dirs(merged_extra)
+    extra_patterns = _normalize_extra_ignore_dirs(merged_extra, ws_root=ws_root)
     baseline_files: dict[str, dict[str, Any]] = {
         rel: meta
         for rel, meta in raw_baseline_files.items()
