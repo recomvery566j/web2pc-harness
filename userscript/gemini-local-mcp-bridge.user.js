@@ -1805,7 +1805,32 @@
         }
       }
 
-      // 4) 输入框为空：顺滑填入唤醒消息、点击发送并结单
+      // 4) 发送前强校验当前 URL 会话 ID，防止冷却期或跳转后误贴到错误对话
+      const expectedSendCid = String(
+        task.target_conversation_id || (meta && meta.conversation_id) || ''
+      ).trim();
+      const actualSendCid = getConversationId();
+      if (expectedSendCid && actualSendCid !== expectedSendCid) {
+        await completeTask(
+          taskId,
+          'failed',
+          {
+            error: 'conversation_id_mismatch',
+            expected_cid: expectedSendCid,
+            actual_cid: actualSendCid || '',
+          },
+          targetSlot
+        );
+        setPillStatus('会话已切换，已阻止误发', '#ef4444');
+        showToast(
+          `已阻止自动发送 ${turnLabel}：当前会话 (${(actualSendCid || '未知').slice(0, 8)}) 与目标会话 (${expectedSendCid.slice(0, 8)}) 不一致。`,
+          'warn',
+          5000
+        );
+        return;
+      }
+
+      // 5) 输入框为空且会话校验通过：顺滑填入唤醒消息、点击发送并结单
       rememberHandledTaskId(taskId);
       setPillStatus(`自动填入唤醒 ${turnLabel}...`, '#10b981');
       await insertPromptText(task.prompt);
@@ -4725,6 +4750,32 @@
         await sleep(400);
       }
       await sleep(1200);
+      const expectedReloadCid = String(
+        saved.cid || (saved.task && saved.task.target_conversation_id) || ''
+      ).trim();
+      const actualReloadCid = getConversationId();
+      if (expectedReloadCid && actualReloadCid !== expectedReloadCid) {
+        const tid = String(saved.task.task_id || saved.task.id || '');
+        if (tid) {
+          await completeTask(
+            tid,
+            'failed',
+            {
+              error: 'conversation_id_mismatch_after_reload',
+              expected_cid: expectedReloadCid,
+              actual_cid: actualReloadCid || '',
+            },
+            saved.targetSlot || 'harness'
+          ).catch(() => {});
+        }
+        setPillStatus('重载后会话不匹配，已中止', '#ef4444');
+        showToast(
+          `重载恢复中止：当前会话 (${(actualReloadCid || '未知').slice(0, 8)}) 与目标会话 (${expectedReloadCid.slice(0, 8)}) 不一致，未发送汇报。`,
+          'warn',
+          5000
+        );
+        return;
+      }
       if (taskRunning) return;
       taskRunning = true;
       try {
