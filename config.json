@@ -72,5 +72,15 @@
   "log": {
     "file": "",
     "level": "INFO"
+  },
+  "session_ledger": {
+    "enabled": true,
+    "dir_name": ".mcp_sessions",
+    "turn_gap_sec": 12.0,
+    "inject_every_calls": 8,
+    "inject_every_output_chars": 32000,
+    "max_snapshot_chars": 1500,
+    "max_recent_keys": 5,
+    "max_keys_chars": 140
   }
 }

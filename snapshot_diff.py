@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 DEFAULT_IGNORE_DIRS: set[str] = {
-    ".git", ".harness", ".mcp_snapshots", ".tmp_outputs", "__pycache__",
+    ".git", ".harness", ".mcp_snapshots", ".mcp_sessions", ".tmp_outputs", "__pycache__",
     "node_modules", ".venv", "venv", "dist", "build", ".pytest_cache", ".mypy_cache",
 }
 DEFAULT_IGNORE_REL_DIRS: tuple[str, ...] = (

@@ -48,6 +48,17 @@ from protocol_oauth import (  # noqa: E402
     verify_mcp_request,
 )
 from snapshot_diff import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_REL_DIRS  # noqa: E402
+from session_ledger import (  # noqa: E402
+    DEFAULT_LEDGER_DIR_NAME,
+    DEFAULT_LEDGER_INJECT_EVERY_CALLS,
+    DEFAULT_LEDGER_INJECT_EVERY_OUTPUT_CHARS,
+    DEFAULT_LEDGER_MAX_KEYS_CHARS,
+    DEFAULT_LEDGER_MAX_RECENT_KEYS,
+    DEFAULT_LEDGER_MAX_SNAPSHOT_CHARS,
+    DEFAULT_LEDGER_TURN_GAP_SEC,
+    SESSION_LEDGER_TOOL_DEF,
+    SessionLedgerManager,
+)
 from workspace_rules import WorkspaceRulesManager  # noqa: E402
 from workspaces import WorkspaceBindingManager  # noqa: E402
 
@@ -109,6 +120,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reinject_every_calls": 20,
         "reinject_every_output_chars": 96000,
         "max_total_chars": 24000,
+    },
+    "session_ledger": {
+        "enabled": True,
+        "dir_name": DEFAULT_LEDGER_DIR_NAME,
+        "turn_gap_sec": DEFAULT_LEDGER_TURN_GAP_SEC,
+        "inject_every_calls": DEFAULT_LEDGER_INJECT_EVERY_CALLS,
+        "inject_every_output_chars": DEFAULT_LEDGER_INJECT_EVERY_OUTPUT_CHARS,
+        "max_snapshot_chars": DEFAULT_LEDGER_MAX_SNAPSHOT_CHARS,
+        "max_recent_keys": DEFAULT_LEDGER_MAX_RECENT_KEYS,
+        "max_keys_chars": DEFAULT_LEDGER_MAX_KEYS_CHARS,
     },
     "harness": {
         "max_rework_rounds": 3,
@@ -845,8 +866,10 @@ class HarnessMcpCore:
             ws_root,
             store_path=eff_state_dir / ".harness_workspace_rules.json",
         )
+        self.ledger = SessionLedgerManager(cfg)
         self.bridge.set_workspace_manager(self.workspaces)
         self.bridge.set_rules_manager(self.rules)
+        self.bridge.set_ledger_manager(self.ledger)
 
         self.orchestrator = orchestrator or HarnessOrchestrator(
             workspace=ws_root,
@@ -979,7 +1002,10 @@ class HarnessMcpCore:
                     "Call `harness_bootstrap` at session start to probe local worker tracks, inspect `worker_roster`, and read the Architect Contract. "
                     "Use `list_dir`/`find_files`/`grep_search`/`read_file` for read-only inspection, `harness_dispatch` or `harness_dispatch_batch` to "
                     "assign coding work to local workers (then STOP your turn immediately and wait for browser bridge wakeup), "
-                    "`harness_audit` to inspect objective snapshot-based diffs, and `harness_resolve` to approve/rework/abort/answer."
+                    "`harness_audit` to inspect objective snapshot-based diffs, and `harness_resolve` to approve/rework/abort/answer. "
+                    "Use `session_ledger` (`append` / `update_snapshot` / `get`) to maintain a compact per-session anti-compaction working ledger "
+                    "(.mcp_sessions/<cid>.md); when `<session_ledger_head>` appears at the tail of tool outputs, check `rev`/`recent_keys`—"
+                    "skip reading if memory matches, or call `session_ledger(action='get')` immediately if background compaction caused drift."
                 ),
             }
         if method == "ping":
@@ -991,7 +1017,10 @@ class HarnessMcpCore:
         ):
             return None
         if method == "tools/list":
-            return {"tools": self.orchestrator.list_tools()}
+            tools = list(self.orchestrator.list_tools())
+            if self.ledger.enabled:
+                tools.append(SESSION_LEDGER_TOOL_DEF)
+            return {"tools": tools}
         if method == "tools/call":
             if not isinstance(params, dict):
                 raise JsonRpcError(-32602, "params must be an object")
@@ -1008,7 +1037,15 @@ class HarnessMcpCore:
             eff_ws = self.workspaces.resolve_active_dir(caller_ctx)
             session_key = WorkspaceRulesManager.resolve_session_key(caller_ctx, mcp_session_id)
 
-            if self.orchestrator.readonly.has_tool(name):
+            if name == "session_ledger" and self.ledger.enabled:
+                result = self.ledger.call_tool(
+                    arguments,
+                    active_ws=eff_ws,
+                    cid=caller_ctx.get("conversation_id"),
+                    tab_id=caller_ctx.get("tab_id"),
+                    mcp_session_id=mcp_session_id,
+                )
+            elif self.orchestrator.readonly.has_tool(name):
                 try:
                     result = self.orchestrator.call_tool(name, arguments, workspace_override=eff_ws)
                 except TypeError:
@@ -1051,6 +1088,7 @@ class HarnessMcpCore:
                     for item in result["content"]
                     if isinstance(item, dict) and item.get("type") == "text"
                 )
+                extra_blocks: list[str] = []
                 inj = self.rules.maybe_build_injection(
                     session_key=session_key,
                     cid=caller_ctx.get("conversation_id"),
@@ -1059,9 +1097,37 @@ class HarnessMcpCore:
                     default_rules_dir=eff_ws,
                 )
                 if inj:
+                    extra_blocks.append(inj["text"])
+                    if inj.get("reason") != "rules_removed":
+                        proto_block = self.ledger.build_rules_protocol_block(
+                            active_ws=eff_ws,
+                            cid=caller_ctx.get("conversation_id"),
+                            tab_id=caller_ctx.get("tab_id"),
+                            mcp_session_id=mcp_session_id,
+                        )
+                        if proto_block:
+                            extra_blocks.append(proto_block)
+
+                is_ledger_write = (
+                    name == "session_ledger"
+                    and str(arguments.get("action") or "").strip().lower() in ("append", "update_snapshot")
+                )
+                sentinel = self.ledger.maybe_build_sentinel(
+                    session_key=session_key,
+                    active_ws=eff_ws,
+                    cid=caller_ctx.get("conversation_id"),
+                    tab_id=caller_ctx.get("tab_id"),
+                    mcp_session_id=mcp_session_id,
+                    is_self_write=is_ledger_write,
+                    output_chars=out_chars,
+                )
+                if sentinel:
+                    extra_blocks.append(sentinel["text"])
+
+                if extra_blocks:
                     result = dict(result)
                     content_list = list(result["content"])
-                    content_list.append({"type": "text", "text": inj["text"]})
+                    content_list.append({"type": "text", "text": "\n\n".join(extra_blocks)})
                     result["content"] = content_list
             return result
         if method in ("resources/list", "resources/templates/list"):

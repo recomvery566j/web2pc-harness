@@ -44,12 +44,14 @@ class BridgeLiteManager:
         task_ttl_sec: float = 1800.0,
         workspace_mgr: Any = None,
         rules_mgr: Any = None,
+        ledger_mgr: Any = None,
     ) -> None:
         self._get_active_harness = get_active_harness
         self._on_cid_bound = on_cid_bound
         self._on_nudge_audit = on_nudge_audit
         self.workspace_mgr = workspace_mgr
         self.rules_mgr = rules_mgr
+        self.ledger_mgr = ledger_mgr
         self.tab_ttl_sec = max(5.0, float(tab_ttl_sec))
         self.task_ttl_sec = max(60.0, float(task_ttl_sec))
 
@@ -73,6 +75,9 @@ class BridgeLiteManager:
 
     def set_rules_manager(self, mgr: Any) -> None:
         self.rules_mgr = mgr
+
+    def set_ledger_manager(self, mgr: Any) -> None:
+        self.ledger_mgr = mgr
 
     def resolve_caller_context(self) -> dict[str, str | None]:
         """Return `{conversation_id, tab_id}` prioritizing a unique generating tab, else active tab."""
@@ -253,6 +258,18 @@ class BridgeLiteManager:
                     self.rules_mgr.bind_tab_to_conversation(tab_id, None)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("rules_mgr.bind_tab_to_conversation failed: %s", exc)
+
+        if self.ledger_mgr is not None:
+            try:
+                ws_dir = None
+                if self.workspace_mgr is not None:
+                    ws_dir = Path(self.workspace_mgr.get_effective_workspace(cid=cid, tab_id=tab_id)["workspace_dir"])
+                if cid:
+                    self.ledger_mgr.bind_tab_to_conversation(tab_id, cid, active_ws=ws_dir)
+                elif prev_cid:
+                    self.ledger_mgr.bind_tab_to_conversation(tab_id, None, active_ws=ws_dir)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("ledger_mgr.bind_tab_to_conversation failed: %s", exc)
 
         if cid and (cid_changed or resolved_ids) and self._on_cid_bound is not None:
             try:
@@ -502,6 +519,14 @@ class BridgeLiteManager:
                     self.rules_mgr.bind_tab_to_conversation(clean_tab, cid)
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning("rules_mgr.bind_tab_to_conversation failed during poll: %s", exc)
+            if self.ledger_mgr is not None:
+                try:
+                    ws_dir = None
+                    if self.workspace_mgr is not None:
+                        ws_dir = Path(self.workspace_mgr.get_effective_workspace(cid=cid, tab_id=clean_tab)["workspace_dir"])
+                    self.ledger_mgr.bind_tab_to_conversation(clean_tab, cid, active_ws=ws_dir)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("ledger_mgr.bind_tab_to_conversation failed during poll: %s", exc)
             if self._on_cid_bound is not None:
                 try:
                     self._on_cid_bound(clean_tab, cid)
