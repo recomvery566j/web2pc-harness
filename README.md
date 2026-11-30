@@ -1,6 +1,8 @@
 # Web2Pc-Harness (`web2pc-harness`) v2.0
 ### Gemini Harness Orchestrator —— 单会话多派发并行 Web + 本地主从编排 MCP 服务
 
+> **语言 / Language：** 简体中文 | [English](README.en.md)
+
 > ### 🔗 双独立项目导航（物理分立 · 职责不同 · 共用同一份前端油猴桥）
 > 本项目与姐妹单兵底座通过浏览器端的统一油猴脚本 **`Gemini Local MCP Bridge`** 按槽位一键秒切（并支持按会话记忆槽位），但**两个后端服务物理分立、端口与子域名各自独立、绝不做工具面融合**（既从物理上根治 Web 主控越俎代庖亲自改代码，又彻底规避云端 MCP 网关缓存同一端点历史工具列表造成的串扰）：
 > - 🎯 **主从编排调度台（本仓库，默认 `:15673`）**：[**`recomvery566j/web2pc-harness`**](https://github.com/recomvery566j/web2pc-harness) —— Web 端 Gemini 担任只读侦察、DAG 并发拆单派发与客观增量 Diff 验收的 **Architect（主控）**；本地异构 Harness（DSH / Antigravity / Claude Code / Codex / OpenCode / 任意 GUI 或 CLI Agent）担任并行施工与自测汇报的 **Worker（从端）**。
@@ -94,3 +96,11 @@ http://127.0.0.1:15673/bridge/gemini-local-mcp-bridge.user.js?token=<你的_pch_
 python -m unittest discover -s "<你的工作区>\Web2Pc-harness\tests" -v
 node --check "<你的工作区>\Web2Pc-harness\userscript\gemini-local-mcp-bridge.user.js"
 ```
+
+---
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE) 发布，可自由使用、修改、分发与商用，请保留版权与许可声明。
+
+Copyright (c) 2026 recomvery566j
