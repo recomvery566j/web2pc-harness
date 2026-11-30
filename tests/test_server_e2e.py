@@ -825,6 +825,68 @@ class TestServerFullStackE2E(unittest.TestCase):
             st_ep, _ = _http_json("GET", f"{self.base_url}{ep}", token=self.token)
             self.assertEqual(st_ep, 200)
 
+    def test_07_session_ledger_tool_sentinel_and_ignore(self) -> None:
+        """Verify confined session_ledger tool, snapshot preservation, sentinel emission, tab->cid migration, and .mcp_sessions ignore."""
+        from session_ledger import SessionLedgerManager
+
+        # 1. tools/list exposes session_ledger
+        st_tl, tl_body = _http_json(
+            "POST",
+            f"{self.base_url}/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 70, "method": "tools/list", "params": {}},
+        )
+        self.assertEqual(st_tl, 200)
+        tool_names = [t["name"] for t in tl_body["result"]["tools"]]
+        self.assertIn("session_ledger", tool_names)
+
+        # 2. append entries & update_snapshot mechanically preserves all LEDGER entries
+        app1 = _mcp_call(
+            self.base_url,
+            self.token,
+            "session_ledger",
+            {"action": "append", "entries": ["完成架构评审", "派发 T1 工单"], "keys": "架构评审 | T1工单"},
+        )
+        self.assertTrue(app1["ok"])
+        self.assertEqual(app1["entries"], 2)
+
+        snap1 = _mcp_call(
+            self.base_url,
+            self.token,
+            "session_ledger",
+            {"action": "update_snapshot", "snapshot": "- 目标：交付主从编排防压缩账本\n- 下一步：跑完回归测试", "keys": "防压缩账本 | 回归测试"},
+        )
+        self.assertTrue(snap1["ok"])
+        self.assertEqual(snap1["entries_preserved"], 2)
+
+        got = _mcp_call(self.base_url, self.token, "session_ledger", {"action": "get"})
+        self.assertTrue(got["ok"])
+        self.assertIn("防压缩账本", got["snapshot"])
+        self.assertEqual(len(got["recent_entries"]), 2)
+
+        # 3. .mcp_sessions is ignored by readonly_tools (find_files / grep_search)
+        ff = _mcp_call(self.base_url, self.token, "find_files", {"pattern": "*.md"})
+        self.assertNotIn(".mcp_sessions", ff.get("_raw_text", ""))
+        gs = _mcp_call(self.base_url, self.token, "grep_search", {"query": "完成架构评审"})
+        self.assertNotIn(".mcp_sessions", gs.get("_raw_text", ""))
+
+        # 4. Sentinel cadence (initial / turn_start / periodic) + tab->cid migration
+        mgr = SessionLedgerManager({"session_ledger": {"turn_gap_sec": 10.0, "inject_every_calls": 2}})
+        tab_file = mgr.resolve_ledger_path(self.ws, tab_id="tab_h1")
+        tab_file.parent.mkdir(parents=True, exist_ok=True)
+        tab_file.write_text("<!-- ledger: rev=1 | keys=init -->\n## SNAPSHOT\n- ok\n\n## LEDGER\n- [R1] init\n", encoding="utf-8")
+        mgr.bind_tab_to_conversation("tab_h1", "cid_h1", active_ws=self.ws)
+        self.assertFalse(tab_file.exists())
+        self.assertTrue(mgr.resolve_ledger_path(self.ws, cid="cid_h1").is_file())
+
+        s_init = mgr.maybe_build_sentinel(session_key="cid:cid_h1", active_ws=self.ws, cid="cid_h1", now=100.0)
+        self.assertIsNotNone(s_init)
+        self.assertEqual(s_init["reason"], "initial")
+        self.assertIsNone(mgr.maybe_build_sentinel(session_key="cid:cid_h1", active_ws=self.ws, cid="cid_h1", now=102.0))
+        s_turn = mgr.maybe_build_sentinel(session_key="cid:cid_h1", active_ws=self.ws, cid="cid_h1", now=120.0)
+        self.assertIsNotNone(s_turn)
+        self.assertEqual(s_turn["reason"], "turn_start")
+
 
 if __name__ == "__main__":
     unittest.main()
